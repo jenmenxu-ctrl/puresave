@@ -37,6 +37,46 @@ get_gh_token() {
   printf "protocol=https\nhost=github.com\nusername=jenmenxu-ctrl\n" | git credential-osxkeychain get 2>/dev/null | awk -F= '$1=="password"{print $2; exit}'
 }
 
+check_tunnel_url() {
+  local url="$1"
+  local timeout="${2:-6}"
+  if curl -sf --max-time "$timeout" "${url}/api/status" >/dev/null 2>&1; then
+    return 0
+  fi
+  local host="${url#https://}"
+  host="${host%%/*}"
+  local real_ip=""
+  real_ip=$(python3 - "$host" <<'PY' 2>/dev/null
+import sys, json, urllib.request
+host = sys.argv[1]
+for doh in (
+    f"https://cloudflare-dns.com/dns-query?name={host}&type=A",
+    f"https://dns.alidns.com/resolve?name={host}&type=A",
+):
+    try:
+        req = urllib.request.Request(doh, headers={"accept": "application/dns-json", "User-Agent": "puresave"})
+        with urllib.request.urlopen(req, timeout=4) as r:
+            data = json.loads(r.read().decode("utf-8"))
+        for ans in data.get("Answer") or []:
+            ip = ans.get("data", "")
+            if ip and not ip.startswith("198.18.") and "." in ip:
+                print(ip)
+                sys.exit(0)
+    except Exception:
+        pass
+PY
+)
+  if [ -n "$real_ip" ]; then
+    if curl -sf --max-time "$timeout" --interface en0 --resolve "${host}:443:${real_ip}" "${url}/api/status" >/dev/null 2>&1; then
+      return 0
+    fi
+    if curl -sf --max-time "$timeout" --resolve "${host}:443:${real_ip}" "${url}/api/status" >/dev/null 2>&1; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
 ensure_server() {
   if ! lsof -ti tcp:3456 -sTCP:LISTEN >/dev/null 2>&1; then
     log "Local server :3456 not listening, starting node server.js..."
@@ -90,7 +130,7 @@ while true; do
 
   if [ $((LOOP_COUNT % 6)) -eq 0 ] && [ -n "$LAST_SYNCED_URL" ]; then
     if curl -sf --max-time 3 http://127.0.0.1:3456/api/status >/dev/null 2>&1; then
-      if ! curl -sf --max-time 10 "${LAST_SYNCED_URL}/api/status" >/dev/null 2>&1; then
+      if ! check_tunnel_url "$LAST_SYNCED_URL" 8; then
         FAIL_COUNT=$((FAIL_COUNT + 1))
         log "Health check failed for ${LAST_SYNCED_URL} (${FAIL_COUNT}/3)"
         if [ "$FAIL_COUNT" -ge 3 ]; then
@@ -111,7 +151,7 @@ while true; do
     if [ -n "$CUR_URL" ] && { [ "$CUR_URL" != "$LAST_SYNCED_URL" ] || [ "$LAN_IP" != "$LAST_SYNCED_LAN" ]; }; then
       READY=0
       for _ in $(seq 1 5); do
-        if curl -sf --max-time 4 "${CUR_URL}/api/status" >/dev/null 2>&1; then
+        if check_tunnel_url "$CUR_URL" 6; then
           READY=1
           break
         fi

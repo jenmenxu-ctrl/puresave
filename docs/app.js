@@ -52,10 +52,10 @@
   const queryApiParam = new URLSearchParams(window.location.search).get('api');
   if (queryApiParam && /^https?:\/\//i.test(queryApiParam)) {
     try {
-      localStorage.setItem(
-        'puresave_api_base',
-        queryApiParam.replace(/\/+$/, '')
-      );
+      const cleanParam = queryApiParam.replace(/\/+$/, '');
+      if (!/trycloudflare\.com/i.test(cleanParam)) {
+        localStorage.setItem('puresave_api_base', cleanParam);
+      }
     } catch (_) {}
   }
 
@@ -66,37 +66,97 @@
     ? queryApiParam || DEFAULT_TUNNEL_API
     : '';
   let serverStatus = { publicUrl: null, lanUrl: window.location.origin };
+  const reachabilityCache = new Map();
+
+  async function fetchJsonWithTimeout(url, options = {}, timeoutMs = 3500) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, { ...options, signal: ctrl.signal });
+      if (!res.ok) return null;
+      return await res.json();
+    } catch (_) {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function isBackendReachable(base, timeoutMs = 3500, bypassCache = false) {
+    if (!base) return true;
+    const cached = reachabilityCache.get(base);
+    if (!bypassCache && cached && Date.now() - cached.ts < 20000) {
+      return cached.ok;
+    }
+    const data = await fetchJsonWithTimeout(
+      `${base}/api/status?t=${Date.now()}`,
+      { cache: 'no-store' },
+      timeoutMs
+    );
+    const ok = Boolean(data && data.ok);
+    reachabilityCache.set(base, { ok, ts: Date.now() });
+    return ok;
+  }
 
   async function refreshDynamicTunnelConfig() {
     if (!isStaticPagesHost) return;
-    const configUrls = [
-      `https://raw.githubusercontent.com/jenmenxu-ctrl/puresave/main/tunnel.json?t=${Date.now()}`,
-      `./tunnel.json?t=${Date.now()}`,
+    const ts = Date.now();
+    const sources = [
+      fetchJsonWithTimeout(`./tunnel.json?t=${ts}`, { cache: 'no-store' }, 3500),
+      fetchJsonWithTimeout(
+        `https://raw.githubusercontent.com/jenmenxu-ctrl/puresave/main/tunnel.json?t=${ts}`,
+        { cache: 'no-store' },
+        3500
+      ),
+      fetchJsonWithTimeout(
+        `https://api.github.com/repos/jenmenxu-ctrl/puresave/contents/tunnel.json?ref=main&t=${ts}`,
+        {
+          cache: 'no-store',
+          headers: { Accept: 'application/vnd.github.v3.raw' },
+        },
+        3500
+      ),
     ];
-    for (const u of configUrls) {
-      try {
-        const r = await fetch(u, { cache: 'no-store' });
-        if (r.ok) {
-          const j = await r.json();
-          if (j && j.macTunnelUrl && /^https?:\/\//i.test(j.macTunnelUrl)) {
-            macTunnelUrl = j.macTunnelUrl.replace(/\/+$/, '');
-          }
-          if (j && j.publicUrl && /^https?:\/\//i.test(j.publicUrl)) {
-            dynamicTunnelUrl = j.publicUrl.replace(/\/+$/, '');
-            apiBase = dynamicTunnelUrl;
-            try {
-              localStorage.setItem('puresave_api_base', dynamicTunnelUrl);
-            } catch (_) {}
-            return;
-          }
-        }
-      } catch (_) {}
+
+    const results = await Promise.all(sources);
+    const validConfigs = results.filter(
+      (j) =>
+        j &&
+        typeof j === 'object' &&
+        ((j.macTunnelUrl && /^https?:\/\//i.test(j.macTunnelUrl)) ||
+          (j.publicUrl && /^https?:\/\//i.test(j.publicUrl)))
+    );
+
+    if (validConfigs.length === 0) return;
+
+    validConfigs.sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0));
+    const best = validConfigs[0];
+
+    if (best.macTunnelUrl && /^https?:\/\//i.test(best.macTunnelUrl)) {
+      macTunnelUrl = best.macTunnelUrl.replace(/\/+$/, '');
+    }
+    if (best.publicUrl && /^https?:\/\//i.test(best.publicUrl)) {
+      dynamicTunnelUrl = best.publicUrl.replace(/\/+$/, '');
+      if (!macTunnelUrl) {
+        apiBase = dynamicTunnelUrl;
+      }
+      if (!/trycloudflare\.com/i.test(dynamicTunnelUrl)) {
+        try {
+          localStorage.setItem('puresave_api_base', dynamicTunnelUrl);
+        } catch (_) {}
+      }
     }
   }
 
   function getCandidateApiBases(preferDomestic = false) {
     if (!isStaticPagesHost) return [''];
-    const saved = localStorage.getItem('puresave_api_base');
+    let saved = null;
+    try {
+      const rawSaved = localStorage.getItem('puresave_api_base');
+      if (rawSaved && !/trycloudflare\.com/i.test(rawSaved)) {
+        saved = rawSaved;
+      }
+    } catch (_) {}
     const ordered = preferDomestic
       ? [macTunnelUrl, DEFAULT_TUNNEL_API, dynamicTunnelUrl]
       : [DEFAULT_TUNNEL_API, dynamicTunnelUrl, macTunnelUrl];
@@ -537,12 +597,12 @@
         });
         btnEl.textContent = '已呼出相册 ✓';
       } else {
-        triggerDownload(proxyUrl);
+        triggerDownload(proxyUrl, filename);
         btnEl.textContent = '已开始下载 ✓';
       }
     } catch (err) {
       if (err.name !== 'AbortError') {
-        triggerDownload(proxyUrl);
+        triggerDownload(proxyUrl, filename);
       }
       btnEl.textContent = origText;
     } finally {
@@ -1001,12 +1061,32 @@
           /douyin|iesdouyin|xiaohongshu|xhslink|rednote|dewu|poizon|dw4|bilibili|b23\.tv/i.test(
             raw
           );
-        if (isStaticPagesHost && (preferDomestic || !dynamicTunnelUrl || !macTunnelUrl)) {
-          await refreshDynamicTunnelConfig();
+
+        if (isStaticPagesHost) {
+          if (!macTunnelUrl || !dynamicTunnelUrl) {
+            await refreshDynamicTunnelConfig();
+          }
+          if (preferDomestic) {
+            const macAlive = macTunnelUrl
+              ? await isBackendReachable(macTunnelUrl, 3500)
+              : false;
+            if (!macAlive) {
+              await refreshDynamicTunnelConfig();
+              if (macTunnelUrl) {
+                await isBackendReachable(macTunnelUrl, 3500, true);
+              }
+            }
+          }
         }
-        let lastBackendErr = null;
+
+        let lastBusinessErr = null;
+        let lastNetworkErr = null;
         const candidates = getCandidateApiBases(preferDomestic);
         for (const base of candidates) {
+          if (isStaticPagesHost && base && base === macTunnelUrl) {
+            const alive = await isBackendReachable(base, 3500);
+            if (!alive) continue;
+          }
           try {
             const ctrl = new AbortController();
             const timer = setTimeout(() => ctrl.abort(), 20000);
@@ -1019,9 +1099,10 @@
             clearTimeout(timer);
             const json = await res.json();
             if (!res.ok || !json.ok) {
-              lastBackendErr = new Error(
+              const errObj = new Error(
                 json.error || '解析失败，请检查链接是否公开有效'
               );
+              lastBusinessErr = errObj;
               if (res.status === 400) {
                 break;
               }
@@ -1032,13 +1113,14 @@
             parsedData = json.data;
             break;
           } catch (err) {
-            lastBackendErr = err;
+            lastNetworkErr = err;
           }
         }
         if (!parsedData) {
           parsedData = await parseClientSideFallback(raw).catch(() => {
             throw (
-              lastBackendErr ||
+              lastBusinessErr ||
+              lastNetworkErr ||
               new Error('解析失败，请检查链接是否公开有效')
             );
           });
@@ -1059,37 +1141,39 @@
     if (isStaticPagesHost) {
       await refreshDynamicTunnelConfig();
     }
-    const candidates = getCandidateApiBases();
+    const candidates = getCandidateApiBases(isStaticPagesHost);
     for (const base of candidates) {
-      try {
-        const res = await fetch(`${base}/api/status`);
-        const data = await res.json();
-        if (data.ok) {
-          apiBase = base;
-          backendOnline = true;
-          serverStatus = data;
-          if (data.publicUrl) {
-            try {
-              localStorage.setItem('puresave_api_base', data.publicUrl);
-            } catch (_) {}
-          }
-          const primaryUrl =
-            data.publicUrl || data.lanUrl || window.location.origin;
-
-          if (data.publicUrl) {
-            publicUrlBanner.classList.remove('hidden');
-            bannerPublicLink.href = data.publicUrl;
-            bannerPublicLink.textContent = data.publicUrl;
-          }
-
-          modalPublicUrl.value = data.publicUrl || '正在生成公网隧道...';
-          modalLanUrl.value = data.lanUrl || window.location.origin;
-          qrCodeImg.src = `https://api.qrserver.com/v1/create-qr-code/?size=220x220&margin=8&data=${encodeURIComponent(
-            primaryUrl
-          )}`;
-          break;
+      const data = await fetchJsonWithTimeout(
+        `${base}/api/status?t=${Date.now()}`,
+        { cache: 'no-store' },
+        3500
+      );
+      if (data && data.ok) {
+        reachabilityCache.set(base, { ok: true, ts: Date.now() });
+        apiBase = base;
+        backendOnline = true;
+        serverStatus = data;
+        if (data.publicUrl && !/trycloudflare\.com/i.test(data.publicUrl)) {
+          try {
+            localStorage.setItem('puresave_api_base', data.publicUrl);
+          } catch (_) {}
         }
-      } catch (_) {}
+        const primaryUrl =
+          data.publicUrl || data.lanUrl || window.location.origin;
+
+        if (data.publicUrl) {
+          publicUrlBanner.classList.remove('hidden');
+          bannerPublicLink.href = data.publicUrl;
+          bannerPublicLink.textContent = data.publicUrl;
+        }
+
+        modalPublicUrl.value = data.publicUrl || '正在生成公网隧道...';
+        modalLanUrl.value = data.lanUrl || window.location.origin;
+        qrCodeImg.src = `https://api.qrserver.com/v1/create-qr-code/?size=220x220&margin=8&data=${encodeURIComponent(
+          primaryUrl
+        )}`;
+        break;
+      }
     }
   }
 

@@ -35,9 +35,18 @@ function getPublicTunnelUrl() {
   try {
     if (fs.existsSync(TUNNEL_INFO_FILE)) {
       const content = fs.readFileSync(TUNNEL_INFO_FILE, 'utf-8').trim();
-      const match = content.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/i);
-      if (match) return match[0];
+      const matches = content.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/gi);
+      if (matches && matches.length > 0) return matches[matches.length - 1];
       if (/^https?:\/\//i.test(content)) return content.split(/\s+/)[0];
+    }
+  } catch (_) {}
+  try {
+    const tunnelJsonPath = path.join(__dirname, 'tunnel.json');
+    if (fs.existsSync(tunnelJsonPath)) {
+      const tj = JSON.parse(fs.readFileSync(tunnelJsonPath, 'utf-8'));
+      if (tj && tj.macTunnelUrl && /^https?:\/\//i.test(tj.macTunnelUrl)) {
+        return tj.macTunnelUrl.trim();
+      }
     }
   } catch (_) {}
   return null;
@@ -274,27 +283,22 @@ async function parseDouyin(inputUrl) {
     // Engine 1A: Try slidesinfo endpoint (used for 图文 / 实况图集 notes)
     try {
       const slidesUrl = `https://www.iesdouyin.com/web/api/v2/aweme/slidesinfo/?reflow_source=reflow_page&aweme_ids=%5B${awemeId}%5D&request_source=200`;
-      const sRes = await fetch(slidesUrl, {
-        headers: {
-          'User-Agent': MOBILE_UA,
-          Accept: 'application/json',
-          Referer: `https://www.iesdouyin.com/share/note/${awemeId}/`,
-        },
+      const sJson = await fetchDomesticJson(slidesUrl, {
+        'User-Agent': MOBILE_UA,
+        Accept: 'application/json',
+        Referer: `https://www.iesdouyin.com/share/note/${awemeId}/`,
       });
-      if (sRes.ok) {
-        const sJson = await sRes.json();
-        if (
-          Array.isArray(sJson?.aweme_details) &&
-          sJson.aweme_details.length > 0
-        ) {
-          return await formatDouyinRouterItem(sJson.aweme_details[0], awemeId);
-        }
-        if (
-          Array.isArray(sJson?.filter_list) &&
-          sJson.filter_list.length > 0
-        ) {
-          overseasFiltered = true;
-        }
+      if (
+        Array.isArray(sJson?.aweme_details) &&
+        sJson.aweme_details.length > 0
+      ) {
+        return await formatDouyinRouterItem(sJson.aweme_details[0], awemeId);
+      }
+      if (
+        Array.isArray(sJson?.filter_list) &&
+        sJson.filter_list.length > 0
+      ) {
+        overseasFiltered = true;
       }
     } catch (_) {}
 
@@ -341,7 +345,9 @@ async function parseDouyin(inputUrl) {
   } catch (err) {
     if (overseasFiltered) {
       throw new Error(
-        `抖音官方对该图文作品 (ID: ${awemeId}) 启用了海外节点访问限制 (filter_reason: 8)。请确认本地 Wi-Fi (en0) 已连接国内网络。`
+        HAS_DARWIN_EN0
+          ? `抖音官方对该图文作品 (ID: ${awemeId}) 启用了海外节点访问限制 (filter_reason: 8)。请确认本地 Wi-Fi (en0) 已连接国内网络。`
+          : `当前连接的是海外云端节点，抖音对该图文作品 (ID: ${awemeId}) 启用了地区访问限制 (filter_reason: 8)。请确认电脑端 PureSave 保持开机在线（自动走国内穿透隧道）后重试。`
       );
     }
     throw err;
@@ -402,15 +408,18 @@ function runCurl(args, maxBuffer = 15 * 1024 * 1024) {
  * Bypasses TUN proxy (utun) so domestic Douyin videos, image notes & Live Photos work seamlessly
  */
 async function fetchDouyinViaDirectChinaSSR(awemeId, preferNote = false) {
-  const realIps = await resolveChinaDomesticIps('www.douyin.com');
-  const candidateIps = realIps.length > 0 ? realIps.slice(0, 2) : [null];
+  const realIps = HAS_DARWIN_EN0
+    ? await resolveChinaDomesticIps('www.douyin.com')
+    : [];
+  const candidateIps =
+    realIps.length > 0 ? [...realIps.slice(0, 2), null] : [null];
   const pageTypes = preferNote ? ['note', 'video'] : ['video', 'note'];
 
   for (const pageType of pageTypes) {
     for (const realIp of candidateIps) {
       const targetUrl = `https://www.douyin.com/${pageType}/${awemeId}`;
       const baseCurlArgs = ['-s', '--max-time', '8'];
-      if (realIp) {
+      if (HAS_DARWIN_EN0 && realIp) {
         baseCurlArgs.push(
           '--interface',
           'en0',
@@ -1371,48 +1380,50 @@ async function parseXiaohongshu(inputUrl) {
   let html = '';
   let bestNote = null;
 
-  try {
-    const xhsHost = new URL(resolvedUrl).hostname;
-    const realIps = await resolveChinaDomesticIps(xhsHost);
-    if (realIps.length > 0) {
-      for (const ua of [DESKTOP_UA, MOBILE_UA]) {
-        const directText = await runCurl([
-          '-s',
-          '-L',
-          '--max-time',
-          '8',
-          '--interface',
-          'en0',
-          '--resolve',
-          `${xhsHost}:443:${realIps[0]}`,
-          '-H',
-          `User-Agent: ${ua}`,
-          '-H',
-          'Accept-Language: zh-CN,zh;q=0.9,en;q=0.8',
-          '-H',
-          'Referer: https://www.xiaohongshu.com/',
-          resolvedUrl,
-        ]).catch(() => '');
-        if (
-          directText.includes('__INITIAL_STATE__') ||
-          directText.includes('og:image') ||
-          directText.includes('og:video')
-        ) {
-          if (!html) html = directText;
-          const extracted = extractXhsNoteFromHtml(directText, noteId);
-          if (extracted) {
-            if (!bestNote || hasXhsLiveStream(extracted)) {
-              bestNote = extracted;
-              html = directText;
-            }
-            if (hasXhsLiveStream(extracted) || extracted.video) {
-              break;
+  if (HAS_DARWIN_EN0) {
+    try {
+      const xhsHost = new URL(resolvedUrl).hostname;
+      const realIps = await resolveChinaDomesticIps(xhsHost);
+      if (realIps.length > 0) {
+        for (const ua of [DESKTOP_UA, MOBILE_UA]) {
+          const directText = await runCurl([
+            '-s',
+            '-L',
+            '--max-time',
+            '8',
+            '--interface',
+            'en0',
+            '--resolve',
+            `${xhsHost}:443:${realIps[0]}`,
+            '-H',
+            `User-Agent: ${ua}`,
+            '-H',
+            'Accept-Language: zh-CN,zh;q=0.9,en;q=0.8',
+            '-H',
+            'Referer: https://www.xiaohongshu.com/',
+            resolvedUrl,
+          ]).catch(() => '');
+          if (
+            directText.includes('__INITIAL_STATE__') ||
+            directText.includes('og:image') ||
+            directText.includes('og:video')
+          ) {
+            if (!html) html = directText;
+            const extracted = extractXhsNoteFromHtml(directText, noteId);
+            if (extracted) {
+              if (!bestNote || hasXhsLiveStream(extracted)) {
+                bestNote = extracted;
+                html = directText;
+              }
+              if (hasXhsLiveStream(extracted) || extracted.video) {
+                break;
+              }
             }
           }
         }
       }
-    }
-  } catch (_) {}
+    } catch (_) {}
+  }
 
   if (!bestNote) {
     for (const ua of [DESKTOP_UA, MOBILE_UA]) {
@@ -2589,11 +2600,13 @@ async function fetchDomesticJson(url, headers = {}) {
         '4',
         '--max-time',
         '10',
-        '-H',
-        `User-Agent: ${DESKTOP_UA}`,
-        '-H',
-        'Referer: https://www.bilibili.com/',
       ];
+      if (!headers['User-Agent']) {
+        args.push('-H', `User-Agent: ${DESKTOP_UA}`);
+      }
+      if (!headers.Referer) {
+        args.push('-H', 'Referer: https://www.bilibili.com/');
+      }
       if (realIps.length > 0) {
         args.push('--interface', 'en0', '--resolve', `${u.hostname}:443:${realIps[0]}`);
       }
@@ -2779,7 +2792,7 @@ function handleProxyStream(req, res, queryUrl) {
   const disposition = queryUrl.searchParams.get('disposition') || 'attachment';
 
   if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) {
-    res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.writeHead(400, { ...CORS_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({ error: '无效的媒体地址' }));
     return;
   }
@@ -2788,7 +2801,7 @@ function handleProxyStream(req, res, queryUrl) {
   try {
     parsedTarget = new URL(targetUrl);
   } catch (_) {
-    res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.writeHead(400, { ...CORS_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({ error: '媒体 URL 格式错误' }));
     return;
   }
@@ -2875,6 +2888,7 @@ function handleProxyStream(req, res, queryUrl) {
     upstreamReq.on('error', (err) => {
       if (!res.headersSent) {
         res.writeHead(502, {
+          ...CORS_HEADERS,
           'Content-Type': 'application/json; charset=utf-8',
         });
         res.end(JSON.stringify({ error: `下载流代理失败: ${err.message}` }));
@@ -2891,7 +2905,7 @@ function handleProxyStream(req, res, queryUrl) {
   const proxyFetch = async (urlToFetch, redirectsLeft = 5) => {
     if (redirectsLeft <= 0) {
       if (!res.headersSent) {
-        res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.writeHead(502, { ...CORS_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
         res.end('Too many redirects');
       }
       return;
@@ -3065,6 +3079,8 @@ const server = http.createServer(async (req, res) => {
     res.end(
       JSON.stringify({
         ok: true,
+        version: '2026.12.03',
+        runtime: HAS_DARWIN_EN0 ? 'mac-domestic' : 'cloud',
         publicUrl,
         lanUrl: `http://${lanIp}:${PORT}`,
         localUrl: `http://localhost:${PORT}`,

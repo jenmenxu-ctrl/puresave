@@ -12,6 +12,7 @@ KEEPALIVE_LOG="$BASE_DIR/.keepalive.log"
 LAST_SYNCED_URL=""
 LAST_SYNCED_LAN=""
 FAIL_COUNT=0
+READY_FAIL_COUNT=0
 LOOP_COUNT=0
 
 log() {
@@ -52,10 +53,11 @@ ensure_server() {
 }
 
 restart_cloudflared() {
-  pkill -f "$CLOUDFLARED_BIN tunnel" >/dev/null 2>&1 || true
+  pkill -x cloudflared >/dev/null 2>&1 || true
   pkill -f "cloudflared tunnel" >/dev/null 2>&1 || true
   rm -f "$TUNNEL_LOG"
   FAIL_COUNT=0
+  READY_FAIL_COUNT=0
   LAST_SYNCED_URL=""
   sleep 2
 }
@@ -65,10 +67,11 @@ ensure_cloudflared() {
     log "Error: $CLOUDFLARED_BIN is missing or not executable."
     return 1
   fi
-  if ! pgrep -f "$CLOUDFLARED_BIN tunnel" >/dev/null 2>&1; then
+  if ! pgrep -x cloudflared >/dev/null 2>&1; then
     rm -f "$TUNNEL_LOG"
     log "Starting cloudflared quick tunnel..."
-    nohup "$CLOUDFLARED_BIN" tunnel --protocol http2 --no-autoupdate --url http://127.0.0.1:3456 --logfile "$TUNNEL_LOG" >/dev/null 2>&1 &
+    nohup "$CLOUDFLARED_BIN" tunnel --protocol http2 --no-autoupdate --metrics 127.0.0.1:0 --url http://127.0.0.1:3456 --logfile "$TUNNEL_LOG" >/dev/null 2>&1 &
+    sleep 3
   fi
 }
 
@@ -116,6 +119,7 @@ while true; do
       done
 
       if [ "$READY" -eq 1 ]; then
+        READY_FAIL_COUNT=0
         GH_TOK=$(get_gh_token)
         if [ -n "$GH_TOK" ]; then
           git checkout -- tunnel.json public/tunnel.json docs/tunnel.json >/dev/null 2>&1 || true
@@ -148,7 +152,12 @@ while true; do
           LAST_SYNCED_LAN="$LAN_IP"
         fi
       else
-        log "Candidate tunnel ${CUR_URL} not reachable yet, will retry."
+        READY_FAIL_COUNT=$((READY_FAIL_COUNT + 1))
+        log "Candidate tunnel ${CUR_URL} not reachable yet (${READY_FAIL_COUNT}/3), will retry."
+        if [ "$READY_FAIL_COUNT" -ge 3 ]; then
+          log "Candidate tunnel ${CUR_URL} failed DNS/edge readiness 3 times, recreating tunnel..."
+          restart_cloudflared
+        fi
       fi
     fi
   fi

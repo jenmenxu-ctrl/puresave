@@ -3817,6 +3817,192 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  if (reqUrl.pathname === '/api/shortcut-direct' && req.method === 'POST') {
+    let workDirToClean = null;
+    try {
+      const payload = await readJsonBody(req, 1e5);
+      const rawInput = payload.input || payload.url || '';
+      const extracted = extractUrlFromText(rawInput) || String(rawInput).slice(0, 120);
+      console.log(`[shortcut-direct] ${extracted}`);
+
+      const parsed = await parseMediaByInput(rawInput);
+      const mediaList = parsed.mediaItems || [];
+      if (mediaList.length === 0) {
+        throw new Error('未解析到可下载的媒体文件');
+      }
+
+      const safePrefix =
+        sanitizeAirDropFilename(
+          `${parsed.platform}_${parsed.title || parsed.id || 'media'}`,
+          0
+        ).replace(/\.[a-z0-9]+$/i, '') || 'puresave_media';
+
+      workDirToClean = path.join(
+        PHOTOS_TEMP_ROOT,
+        `sc-direct-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+      );
+      fs.mkdirSync(workDirToClean, { recursive: true });
+
+      const hasLive = mediaList.some((m) => Boolean(m.liveVideoUrl));
+      if (
+        hasLive &&
+        process.platform === 'darwin' &&
+        fs.existsSync(LIVE_PHOTO_SYNTH_BIN)
+      ) {
+        let importedTotal = 0;
+        let liveCount = 0;
+        for (let i = 0; i < mediaList.length; i++) {
+          const item = mediaList[i];
+          const itemBase =
+            mediaList.length > 1 ? `${safePrefix}_${i + 1}` : safePrefix;
+          if (item.liveVideoUrl) {
+            const pairDir = path.join(workDirToClean, `live_${i + 1}`);
+            const { heicPath, movPath } = await synthesizeLivePhotoPair(
+              item.url,
+              item.liveVideoUrl,
+              pairDir,
+              itemBase
+            );
+            const count = await importFilesToMacPhotos([heicPath, movPath]);
+            if (count < 1) {
+              throw new Error(`第 ${i + 1} 张实况导入苹果相册失败`);
+            }
+            importedTotal += count;
+            liveCount += 1;
+          } else {
+            const bestVariant =
+              (item.variants || []).find((v) => v.isBest && !v.isLiveVideo) ||
+              (item.variants || [])[0] ||
+              {};
+            let ext = (
+              bestVariant.ext || (item.type === 'video' ? 'mp4' : 'jpg')
+            ).toLowerCase();
+            if (ext === 'webp') ext = 'jpg';
+            const outPath = path.join(workDirToClean, `${itemBase}.${ext}`);
+            await downloadMediaToFile(bestVariant.url || item.url, outPath);
+            const count = await importFilesToMacPhotos([outPath]);
+            importedTotal += Math.max(count, 1);
+          }
+        }
+        const msg =
+          liveCount === importedTotal
+            ? `已合成 ${liveCount} 张真·实况存入苹果相册，自动同步手机`
+            : `已存入 ${importedTotal} 项（含 ${liveCount} 张真·实况）到苹果相册，自动同步手机`;
+        const jsonBuf = Buffer.from(
+          JSON.stringify({
+            ok: true,
+            savedToCloudPhotos: true,
+            total: importedTotal,
+            liveCount,
+            message: msg,
+          }),
+          'utf8'
+        );
+        res.writeHead(200, {
+          ...CORS_HEADERS,
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Length': jsonBuf.length,
+          'Content-Disposition': 'attachment; filename="result.json"',
+        });
+        res.end(jsonBuf);
+        return;
+      }
+
+      if (mediaList.length === 1) {
+        const item = mediaList[0];
+        const bestVariant =
+          (item.variants || []).find((v) => v.isBest && !v.isLiveVideo) ||
+          (item.variants || [])[0] ||
+          {};
+        let ext = (bestVariant.ext || (item.type === 'video' ? 'mp4' : 'jpg')).toLowerCase();
+        if (ext === 'webp') ext = 'jpg';
+        const targetUrl = bestVariant.url || item.url;
+        const outFile = path.join(workDirToClean, `media.${ext}`);
+        await downloadMediaToFile(targetUrl, outFile);
+
+        const mimeMap = {
+          mp4: 'video/mp4',
+          mov: 'video/quicktime',
+          jpg: 'image/jpeg',
+          jpeg: 'image/jpeg',
+          png: 'image/png',
+        };
+        const stat = fs.statSync(outFile);
+        const dlName = `${safePrefix}.${ext}`;
+        res.writeHead(200, {
+          ...CORS_HEADERS,
+          'Content-Type': mimeMap[ext] || 'application/octet-stream',
+          'Content-Length': stat.size,
+          'Content-Disposition': `attachment; filename="media.${ext}"; filename*=UTF-8''${encodeURIComponent(dlName)}`,
+        });
+        fs.createReadStream(outFile).pipe(res);
+        res.on('finish', () => {
+          try { fs.rmSync(workDirToClean, { recursive: true, force: true }); } catch (_) {}
+        });
+        workDirToClean = null;
+        return;
+      }
+
+      // Multi-item gallery / multi-Live-Photo -> bundle flat files into puresave_batch.zip
+      const batchDir = path.join(workDirToClean, 'batch');
+      fs.mkdirSync(batchDir, { recursive: true });
+      const flatFiles = [];
+      for (let i = 0; i < mediaList.length; i++) {
+        const item = mediaList[i];
+        const itemBase = `${safePrefix}_${i + 1}`;
+        if (item.liveVideoUrl) {
+          const { heicPath, movPath } = await synthesizeLivePhotoPair(
+            item.url,
+            item.liveVideoUrl,
+            batchDir,
+            itemBase
+          );
+          flatFiles.push(heicPath, movPath);
+        } else {
+          const bestVariant =
+            (item.variants || []).find((v) => v.isBest && !v.isLiveVideo) ||
+            (item.variants || [])[0] ||
+            {};
+          let ext = (bestVariant.ext || (item.type === 'video' ? 'mp4' : 'jpg')).toLowerCase();
+          if (ext === 'webp') ext = 'jpg';
+          const outPath = path.join(batchDir, `${itemBase}.${ext}`);
+          await downloadMediaToFile(bestVariant.url || item.url, outPath);
+          flatFiles.push(outPath);
+        }
+      }
+      const zipPath = path.join(workDirToClean, 'puresave_batch.zip');
+      await execFileAsync('/usr/bin/zip', ['-j', '-q', zipPath, ...flatFiles], {
+        timeout: 45000,
+      });
+      const zipBuf = fs.readFileSync(zipPath);
+      res.writeHead(200, {
+        ...CORS_HEADERS,
+        'Content-Type': 'application/zip',
+        'Content-Length': zipBuf.length,
+        'Content-Disposition': `attachment; filename="puresave_batch.zip"; filename*=UTF-8''${encodeURIComponent(`${safePrefix}.zip`)}`,
+      });
+      res.end(zipBuf);
+    } catch (err) {
+      const errMsg = err.message || '直存失败';
+      const errBuf = Buffer.from(
+        JSON.stringify({ ok: false, error: errMsg, message: errMsg }),
+        'utf8'
+      );
+      res.writeHead(err.statusCode || 422, {
+        ...CORS_HEADERS,
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Length': errBuf.length,
+        'Content-Disposition': 'attachment; filename="result.json"',
+      });
+      res.end(errBuf);
+    } finally {
+      if (workDirToClean) {
+        try { fs.rmSync(workDirToClean, { recursive: true, force: true }); } catch (_) {}
+      }
+    }
+    return;
+  }
+
   if (reqUrl.pathname === '/api/live-pvt' && (req.method === 'GET' || req.method === 'POST')) {
     let workDirToClean = null;
     try {

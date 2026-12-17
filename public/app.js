@@ -1,4 +1,5 @@
 (() => {
+  const globalnavHeader = document.getElementById('globalnavHeader');
   const parseForm = document.getElementById('parseForm');
   const urlInput = document.getElementById('urlInput');
   const detectedBadge = document.getElementById('detectedBadge');
@@ -8,13 +9,7 @@
   const btnText = submitBtn.querySelector('.btn-text');
   const btnSpinner = submitBtn.querySelector('.btn-spinner');
 
-
-  const publicUrlBanner = document.getElementById('publicUrlBanner');
-  const bannerPublicLink = document.getElementById('bannerPublicLink');
-  const copyPublicUrlBtn = document.getElementById('copyPublicUrlBtn');
-  const showQrModalBtn = document.getElementById('showQrModalBtn');
   const mobileAccessBtn = document.getElementById('mobileAccessBtn');
-
   const mobileModal = document.getElementById('mobileModal');
   const closeModalBtn = document.getElementById('closeModalBtn');
   const qrCodeImg = document.getElementById('qrCodeImg');
@@ -32,16 +27,30 @@
   const authorHandle = document.getElementById('authorHandle');
   const platformBadge = document.getElementById('platformBadge');
   const mediaTitle = document.getElementById('mediaTitle');
+  const batchPhotosBtn = document.getElementById('batchPhotosBtn');
+  const batchAirDropBtn = document.getElementById('batchAirDropBtn');
   const batchDownloadBtn = document.getElementById('batchDownloadBtn');
-  const batchCount = document.getElementById('batchCount');
   const musicDownloadBtn = document.getElementById('musicDownloadBtn');
-  const coverDownloadBtn = document.getElementById('coverDownloadBtn');
   const mediaGrid = document.getElementById('mediaGrid');
 
   const historySection = document.getElementById('historySection');
   const historyList = document.getElementById('historyList');
   const historyCount = document.getElementById('historyCount');
   const clearHistoryBtn = document.getElementById('clearHistoryBtn');
+  const appleToast = document.getElementById('appleToast');
+
+  const ICONS = {
+    download:
+      '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11"/><path d="m7.5 11.5 4.5 4.5 4.5-4.5"/><path d="M5 19h14"/></svg>',
+    mobileSave:
+      '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16V4"/><path d="m7.5 8.5 4.5-4.5 4.5 4.5"/><path d="M5 13v5a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-5"/></svg>',
+    photos:
+      '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="3"/><circle cx="9" cy="10" r="1.4"/><path d="m20.5 15.5-4.2-4.2a1.2 1.2 0 0 0-1.7 0L7.5 18.4"/></svg>',
+    livePhoto:
+      '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9" stroke-dasharray="2.2 2.4"/><circle cx="12" cy="12" r="4.8"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/></svg>',
+    airdrop:
+      '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.9 16.9a9.5 9.5 0 1 1 14.2 0"/><path d="M7.8 14.1a5.8 5.8 0 1 1 8.4 0"/><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/><path d="M12 15.5v5"/></svg>',
+  };
 
   const HISTORY_KEY = 'puresave_history_v2';
   const DEFAULT_TUNNEL_API =
@@ -65,8 +74,31 @@
   let apiBase = isStaticPagesHost
     ? queryApiParam || DEFAULT_TUNNEL_API
     : '';
-  let serverStatus = { publicUrl: null, lanUrl: window.location.origin };
+  let serverStatus = {
+    publicUrl: null,
+    lanUrl: window.location.origin,
+    airdropSupported: !isStaticPagesHost,
+    photosSupported: !isStaticPagesHost,
+  };
   const reachabilityCache = new Map();
+  let toastTimer = null;
+
+  function showToast(msg) {
+    if (!appleToast || !msg) return;
+    appleToast.textContent = msg;
+    appleToast.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      appleToast.classList.remove('show');
+    }, 2400);
+  }
+
+  function updateHeaderScroll() {
+    if (!globalnavHeader) return;
+    globalnavHeader.classList.toggle('scrolled', window.scrollY > 8);
+  }
+  window.addEventListener('scroll', updateHeaderScroll, { passive: true });
+  updateHeaderScroll();
 
   async function fetchJsonWithTimeout(url, options = {}, timeoutMs = 3500) {
     const ctrl = new AbortController();
@@ -189,8 +221,12 @@
 
   function extractUrlClient(input) {
     if (!input || typeof input !== 'string') return null;
-    const m = input.trim().match(/https?:\/\/[^\s"'<>，。！？；：）】\]）]+/i);
-    return m ? m[0].replace(/[.,!?;:)'"\]）】>]+$/, '') : null;
+    const matches = input
+      .trim()
+      .match(/https?:\/\/[^\s"'<>，。！？；：）】\]）\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]+/gi);
+    return matches && matches.length > 0
+      ? matches[matches.length - 1].replace(/[.,!?;:)'"\]）】>]+$/, '')
+      : null;
   }
 
   async function parseClientSideFallback(rawInput) {
@@ -199,7 +235,6 @@
       throw new Error('未识别到有效链接，请粘贴包含 http/https 的分享口令或链接');
     }
 
-    // 1. X / Twitter direct browser CORS API
     const xMatch = url.match(/(?:x\.com|twitter\.com)\/[^/]+\/status\/(\d+)/i);
     if (xMatch) {
       const statusId = xMatch[1];
@@ -224,13 +259,11 @@
               thumbnail: m.thumbnail_url || bestUrl,
               variants: [
                 {
-                  label: isVideo
-                    ? '最高码率无损原画 (Lossless MP4)'
-                    : '无损未压缩原图 (:orig 4K)',
+                  label: isVideo ? '原画视频' : '无损原图',
                   quality:
                     m.size?.width && m.size?.height
-                      ? `${m.size.width}x${m.size.height} · 原画`
-                      : 'Original Lossless',
+                      ? `${m.size.width}×${m.size.height}`
+                      : '原画',
                   url: bestUrl,
                   ext: isVideo ? 'mp4' : 'jpg',
                   isBest: true,
@@ -240,12 +273,12 @@
           });
           return {
             platform: 'x',
-            platformName: 'X (Twitter)',
+            platformName: 'X',
             id: statusId,
             type: mediaItems.length > 1 ? 'gallery' : mediaItems[0].type,
             title: vx.text || `X 推文 #${statusId}`,
             author: {
-              name: vx.user_name || 'X Creator',
+              name: vx.user_name || 'X 创作者',
               username: vx.user_screen_name ? `@${vx.user_screen_name}` : '',
               avatar: vx.user_profile_image_url || '',
             },
@@ -256,7 +289,6 @@
       }
     }
 
-    // 2. TikTok / Douyin direct browser CORS API (TikWM)
     if (/tiktok\.com|douyin\.com|iesdouyin\.com/i.test(url)) {
       const isTiktok = /tiktok\.com/i.test(url);
       const res = await fetch(
@@ -273,10 +305,10 @@
         if (Array.isArray(d.images) && d.images.length > 0) {
           return {
             platform: isTiktok ? 'tiktok' : 'douyin',
-            platformName: isTiktok ? 'TikTok' : '抖音 (Douyin)',
+            platformName: isTiktok ? 'TikTok' : '抖音',
             id: d.id || String(Date.now()),
             type: 'gallery',
-            title: d.title || '无水印图集作品',
+            title: d.title || '无水印图集',
             author,
             cover: d.origin_cover || d.images[0],
             musicUrl: d.music || '',
@@ -287,8 +319,8 @@
               thumbnail: imgUrl,
               variants: [
                 {
-                  label: '无损无水印原图 (Lossless JPG)',
-                  quality: 'Original HD JPG',
+                  label: '无水印原图',
+                  quality: '高清原图',
                   url: imgUrl,
                   ext: 'jpg',
                   isBest: true,
@@ -300,10 +332,10 @@
         const hdUrl = d.hdplay || d.play;
         return {
           platform: isTiktok ? 'tiktok' : 'douyin',
-          platformName: isTiktok ? 'TikTok' : '抖音 (Douyin)',
+          platformName: isTiktok ? 'TikTok' : '抖音',
           id: d.id || String(Date.now()),
           type: 'video',
-          title: d.title || '无水印原画视频',
+          title: d.title || '无水印视频',
           author,
           cover: d.origin_cover || d.cover || '',
           musicUrl: d.music || '',
@@ -315,8 +347,8 @@
               thumbnail: d.origin_cover || d.cover || '',
               variants: [
                 {
-                  label: '原画无损无水印 (HD Lossless)',
-                  quality: '1080P 原画最高码率',
+                  label: '无水印原画',
+                  quality: '高清 MP4',
                   url: hdUrl,
                   ext: 'mp4',
                   isBest: true,
@@ -328,7 +360,7 @@
       }
     }
 
-    throw new Error('请检查链接是否有效，或确保本地/隧道解析后端在线');
+    throw new Error('请检查链接是否有效，或确保本地服务在线');
   }
 
   function sanitizeFilename(str, fallback = 'media') {
@@ -341,19 +373,6 @@
     return clean || fallback;
   }
 
-  function getBadgeClass(platform) {
-    const map = {
-      douyin: 'detected-douyin',
-      xiaohongshu: 'detected-xiaohongshu',
-      x: 'detected-x',
-      instagram: 'detected-instagram',
-      dewu: 'detected-dewu',
-      bilibili: 'detected-bilibili',
-      tiktok: 'detected-tiktok',
-    };
-    return map[platform] || 'detected-x';
-  }
-
   function updateInputBadge() {
     const val = urlInput.value.trim();
     clearBtn.classList.toggle('hidden', !val);
@@ -363,36 +382,74 @@
       return;
     }
 
+    let label = '';
     if (/douyin\.com|iesdouyin\.com/i.test(val) || /^\d{18,20}$/.test(val)) {
-      detectedBadge.textContent = '已识别：抖音 (Douyin) 分享链接';
-      detectedBadge.className = 'detected-badge detected-douyin';
+      label = '抖音';
     } else if (/xiaohongshu\.com|xhslink\.com|xhslink\.cn|rednote\.com/i.test(val)) {
-      detectedBadge.textContent = '已识别：小红书 (RED) 分享链接';
-      detectedBadge.className = 'detected-badge detected-xiaohongshu';
+      label = '小红书';
     } else if (/instagram\.com|instagr\.am/i.test(val)) {
-      detectedBadge.textContent = '已识别：Instagram 帖子 / Reels';
-      detectedBadge.className = 'detected-badge detected-instagram';
+      label = 'Instagram';
     } else if (/dewu\.com|poizon\.com|dw4\.co|duapp\.com/i.test(val)) {
-      detectedBadge.textContent = '已识别：得物 (Poizon) 分享链接';
-      detectedBadge.className = 'detected-badge detected-dewu';
+      label = '得物';
     } else if (/bilibili\.com|b23\.tv|bili2233\.cn/i.test(val)) {
-      detectedBadge.textContent = '已识别：哔哩哔哩 (B站) 视频链接';
-      detectedBadge.className = 'detected-badge detected-bilibili';
+      label = '哔哩哔哩';
     } else if (/x\.com|twitter\.com|vxtwitter\.com|fxtwitter\.com|t\.co/i.test(val)) {
-      detectedBadge.textContent = '已识别：X (Twitter) 推文链接';
-      detectedBadge.className = 'detected-badge detected-x';
+      label = 'X';
     } else if (/tiktok\.com/i.test(val)) {
-      detectedBadge.textContent = '已识别：TikTok 链接';
-      detectedBadge.className = 'detected-badge detected-tiktok';
+      label = 'TikTok';
     } else if (/https?:\/\//i.test(val)) {
-      detectedBadge.textContent = '已识别：分享网址（将自动追踪重定向）';
-      detectedBadge.className = 'detected-badge detected-x';
+      label = '网页链接';
+    }
+
+    if (label) {
+      detectedBadge.textContent = `已识别 · ${label}`;
+      detectedBadge.className = 'detected-badge';
     } else {
       detectedBadge.className = 'detected-badge hidden';
     }
   }
 
   urlInput.addEventListener('input', updateInputBadge);
+
+  function applyPastedAndExtract(rawText) {
+    const clean = (rawText || '').trim();
+    if (!clean) return false;
+    if (/https?:\/\/|^\d{18,20}$|^[0-9a-f]{24}$/i.test(clean)) {
+      urlInput.value = clean;
+      urlInput.scrollTop = 0;
+      updateInputBadge();
+      hideError();
+      parseForm.requestSubmit();
+      return true;
+    }
+    return false;
+  }
+
+  urlInput.addEventListener('paste', (e) => {
+    const pasted = e.clipboardData?.getData('text');
+    if (pasted && applyPastedAndExtract(pasted)) {
+      e.preventDefault();
+    }
+  });
+
+  document.addEventListener('paste', (e) => {
+    if (mobileModal.classList.contains('open')) return;
+    const active = document.activeElement;
+    if (active === urlInput) return;
+    if (
+      active &&
+      (active.tagName === 'INPUT' ||
+        active.tagName === 'TEXTAREA' ||
+        active.isContentEditable)
+    ) {
+      return;
+    }
+    const pasted = e.clipboardData?.getData('text');
+    if (pasted && applyPastedAndExtract(pasted)) {
+      e.preventDefault();
+      urlInput.focus();
+    }
+  });
 
   urlInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -405,13 +462,17 @@
     try {
       const text = await navigator.clipboard.readText();
       if (text) {
-        urlInput.value = text;
+        urlInput.value = text.trim();
+        urlInput.scrollTop = 0;
         updateInputBadge();
+        hideError();
         parseForm.requestSubmit();
+      } else {
+        showToast('剪贴板为空');
       }
     } catch (_) {
       urlInput.focus();
-      showError('请直接在输入框长按选择「粘贴」或按 Cmd+V / Ctrl+V');
+      showError('请直接在输入框长按粘贴或按 Command+V');
     }
   });
 
@@ -433,18 +494,26 @@
 
   function setLoading(loading) {
     submitBtn.disabled = loading;
-    btnText.textContent = loading
-      ? '正在深度无损解析原片源...'
-      : '⚡ 立即无损去水印提取';
+    btnText.textContent = loading ? '解析中' : '提取';
     btnSpinner.classList.toggle('hidden', !loading);
+    resultSection.classList.toggle('is-loading', loading);
+  }
+
+  function getMimeTypeByExt(ext) {
+    const lower = (ext || '').toLowerCase();
+    if (lower === 'mp4') return 'video/mp4';
+    if (lower === 'mov') return 'video/quicktime';
+    if (lower === 'png') return 'image/png';
+    if (lower === 'webp') return 'image/webp';
+    return 'image/jpeg';
   }
 
   async function triggerDownload(proxyUrl, filename = 'puresave-media', btnEl = null) {
     const origHtml = btnEl ? btnEl.innerHTML : '';
     try {
       if (btnEl) {
-        btnEl.innerHTML = '⏳ 下载中...';
-        btnEl.style.pointerEvents = 'none';
+        btnEl.textContent = '下载中…';
+        btnEl.disabled = true;
       }
       let finalName = filename;
       try {
@@ -454,13 +523,25 @@
         }
       } catch (_) {}
 
+      if (!isStaticPagesHost && /\/api\/proxy\b/.test(proxyUrl)) {
+        const a = document.createElement('a');
+        a.href = proxyUrl;
+        a.download = finalName;
+        a.style.display = 'none';
+        document.body.appendChild(a);
+        a.click();
+        setTimeout(() => a.remove(), 2000);
+        if (btnEl) btnEl.textContent = '已开始';
+        showToast('已开始下载');
+        return;
+      }
+
       const controller = new AbortController();
       const connectTimer = setTimeout(() => controller.abort(), 12000);
       const res = await fetch(proxyUrl, { signal: controller.signal });
       clearTimeout(connectTimer);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const contentLength = parseInt(res.headers.get('content-length') || '0', 10);
-      // For large files (>25MB, e.g. long X/Bilibili videos), stream directly via browser download instead of buffering in RAM
       if (contentLength > 25 * 1024 * 1024) {
         if (res.body) {
           res.body.cancel().catch(() => {});
@@ -472,9 +553,8 @@
         document.body.appendChild(a);
         a.click();
         setTimeout(() => a.remove(), 2000);
-        if (btnEl) {
-          btnEl.innerHTML = '✅ 已开始下载';
-        }
+        if (btnEl) btnEl.textContent = '已开始';
+        showToast('已开始下载');
         return;
       }
       const blob = await res.blob();
@@ -489,9 +569,8 @@
         a.remove();
         URL.revokeObjectURL(blobUrl);
       }, 6000);
-      if (btnEl) {
-        btnEl.innerHTML = '✅ 已保存';
-      }
+      if (btnEl) btnEl.textContent = '已保存';
+      showToast('已保存到本地');
     } catch (err) {
       let fallbackUrl = null;
       try {
@@ -525,7 +604,7 @@
             document.body.appendChild(a);
             a.click();
             setTimeout(() => a.remove(), 1500);
-            if (btnEl) btnEl.innerHTML = '↗ 已开始下载';
+            if (btnEl) btnEl.textContent = '已开始';
           } else {
             const blob = await directRes.blob();
             const blobUrl = URL.createObjectURL(blob);
@@ -539,7 +618,7 @@
               a.remove();
               URL.revokeObjectURL(blobUrl);
             }, 6000);
-            if (btnEl) btnEl.innerHTML = '✅ 已保存';
+            if (btnEl) btnEl.textContent = '已保存';
           }
         } catch (_) {
           const a = document.createElement('a');
@@ -550,76 +629,245 @@
           document.body.appendChild(a);
           a.click();
           setTimeout(() => a.remove(), 1500);
-          if (btnEl) {
-            btnEl.innerHTML = '↗ 已打开原链';
-          }
+          if (btnEl) btnEl.textContent = '已打开';
         }
       } else {
-        showError(`下载失败: ${err.message}`);
+        showError(`下载失败：${err.message}`);
       }
     } finally {
       if (btnEl) {
-        btnEl.style.pointerEvents = '';
+        btnEl.disabled = false;
         setTimeout(() => {
           btnEl.innerHTML = origHtml;
-        }, 2000);
+        }, 1800);
       }
     }
   }
 
-  /**
-   * Native mobile share-to-photos helper (for iOS Safari / Android Chrome)
-   */
   async function shareOrSaveToMobilePhotos(proxyUrl, filename, ext, btnEl) {
-    const origText = btnEl.textContent;
+    const origHtml = btnEl.innerHTML;
     try {
-      btnEl.textContent = '准备中...';
+      btnEl.textContent = '准备中…';
       btnEl.disabled = true;
       const res = await fetch(proxyUrl);
       if (!res.ok) throw new Error('下载失败');
       const blob = await res.blob();
-      const mimeType =
-        ext === 'mp4'
-          ? 'video/mp4'
-          : ext === 'mov'
-          ? 'video/quicktime'
-          : ext === 'png'
-          ? 'image/png'
-          : ext === 'webp'
-          ? 'image/webp'
-          : 'image/jpeg';
-      const file = new File([blob], filename, { type: mimeType });
+      const file = new File([blob], filename, { type: getMimeTypeByExt(ext) });
 
       if (navigator.canShare && navigator.canShare({ files: [file] })) {
         await navigator.share({
           files: [file],
           title: filename,
         });
-        btnEl.textContent = '已呼出相册 ✓';
+        btnEl.textContent = '已呼出';
       } else {
-        triggerDownload(proxyUrl, filename);
-        btnEl.textContent = '已开始下载 ✓';
+        await triggerDownload(proxyUrl, filename);
+        btnEl.textContent = '已下载';
       }
     } catch (err) {
       if (err.name !== 'AbortError') {
-        triggerDownload(proxyUrl, filename);
+        await triggerDownload(proxyUrl, filename);
       }
-      btnEl.textContent = origText;
+      btnEl.innerHTML = origHtml;
     } finally {
       btnEl.disabled = false;
       setTimeout(() => {
-        btnEl.textContent = origText;
-      }, 2000);
+        btnEl.innerHTML = origHtml;
+      }, 1800);
     }
   }
 
+  function resolveMacAirDropBase() {
+    if (!isStaticPagesHost && serverStatus.airdropSupported) return '';
+    if (serverStatus.airdropSupported && apiBase) return apiBase;
+    if (macTunnelUrl) return macTunnelUrl;
+    return null;
+  }
+
+  function resolveMacPhotosBase() {
+    if (!isStaticPagesHost && (serverStatus.photosSupported ?? true)) return '';
+    if (serverStatus.photosSupported && apiBase) return apiBase;
+    if (macTunnelUrl) return macTunnelUrl;
+    return null;
+  }
+
+  async function saveItemsToMacPhotos(items, btnEl) {
+    if (!Array.isArray(items) || items.length === 0) return;
+    const origHtml = btnEl ? btnEl.innerHTML : '';
+    const hasLive = items.some((it) => Boolean(it.liveVideoUrl));
+    const macBase = resolveMacPhotosBase();
+
+    if (macBase === null) {
+      showToast('当前环境未连接电脑本地相册服务');
+      return;
+    }
+
+    try {
+      if (btnEl) {
+        btnEl.textContent = hasLive ? '合成实况中…' : '存入相册中…';
+        btnEl.disabled = true;
+      }
+
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 120000);
+      const res = await fetch(`${macBase}/api/save-to-photos`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ items }),
+        signal: ctrl.signal,
+      });
+      clearTimeout(timer);
+      const json = await res.json();
+      if (!res.ok || !json.ok) {
+        throw new Error(json.error || '保存到电脑相册失败');
+      }
+
+      if (btnEl) {
+        btnEl.textContent = json.liveCount > 0 ? '已存实况' : '已存相册';
+      }
+      if (json.liveCount > 0) {
+        showToast(
+          items.length > 1
+            ? `已将 ${items.length} 项（含 ${json.liveCount} 组真·实况）存入电脑相册`
+            : '已合成真·实况并存入电脑相册'
+        );
+      } else {
+        showToast(
+          items.length > 1
+            ? `已将 ${items.length} 项存入电脑相册`
+            : '已保存到电脑相册'
+        );
+      }
+    } catch (err) {
+      if (err.name === 'AbortError') {
+        showToast('存入相册超时，请重试');
+      } else {
+        showError(err.message || '保存到电脑相册失败');
+        showToast(err.message || '保存到电脑相册失败');
+      }
+    } finally {
+      if (btnEl) {
+        btnEl.disabled = false;
+        setTimeout(() => {
+          btnEl.innerHTML = origHtml;
+        }, 2200);
+      }
+    }
+  }
+
+  async function triggerAirDrop(items, btnEl) {
+    if (!Array.isArray(items) || items.length === 0) return;
+    const origHtml = btnEl ? btnEl.innerHTML : '';
+    const isMobileDevice = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
+    const macBase = !isMobileDevice ? resolveMacAirDropBase() : null;
+
+    try {
+      if (btnEl) {
+        btnEl.textContent = '传送中…';
+        btnEl.disabled = true;
+      }
+
+      if (macBase !== null) {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 90000);
+        const res = await fetch(`${macBase}/api/airdrop`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            items: items.map((it) => ({ url: it.url, filename: it.filename })),
+          }),
+          signal: ctrl.signal,
+        });
+        clearTimeout(timer);
+        const json = await res.json();
+        if (!res.ok || !json.ok) {
+          throw new Error(json.error || '隔空传送失败');
+        }
+        if (btnEl) btnEl.textContent = '已发起';
+        showToast(
+          items.length > 1
+            ? `已发起隔空传送（共 ${items.length} 项）`
+            : '已发起隔空传送'
+        );
+        return;
+      }
+
+      // Mobile or browser-native fallback via Web Share API (supports multi-file AirDrop on iOS)
+      const files = [];
+      for (const it of items) {
+        const proxyUrl = buildProxyUrl(it.url, it.filename, 'attachment');
+        const res = await fetch(proxyUrl);
+        if (!res.ok) throw new Error('获取媒体文件失败');
+        const blob = await res.blob();
+        files.push(
+          new File([blob], it.filename, { type: getMimeTypeByExt(it.ext) })
+        );
+      }
+
+      if (navigator.canShare && navigator.canShare({ files })) {
+        await navigator.share({
+          files,
+          title: items[0].filename,
+        });
+        if (btnEl) btnEl.textContent = '已呼出';
+        showToast('请在系统面板选择隔空投送设备');
+      } else {
+        throw new Error('当前浏览器不支持系统隔空投送，请在 Mac 本地服务或 Safari 中使用');
+      }
+    } catch (err) {
+      if (err.name === 'AbortError') {
+        showToast('已取消隔空传送');
+      } else {
+        showError(err.message || '隔空传送失败');
+        showToast(err.message || '隔空传送失败');
+      }
+    } finally {
+      if (btnEl) {
+        btnEl.disabled = false;
+        setTimeout(() => {
+          btnEl.innerHTML = origHtml;
+        }, 1800);
+      }
+    }
+  }
+
+  function resolveItemPrimary(item, idx, totalCount, baseFilePrefix) {
+    const allVariants = item.variants || [
+      {
+        label: '无损原件',
+        quality: '原画',
+        url: item.url,
+        ext: item.type === 'video' ? 'mp4' : 'jpg',
+        isBest: true,
+      },
+    ];
+    const liveVariant = allVariants.find(
+      (v) => v.isLiveVideo && (v.ext || 'mp4') === 'mp4'
+    );
+    const chosen = liveVariant || allVariants[0];
+    const isLive = Boolean(chosen.isLiveVideo);
+    const ext = chosen.ext || (item.type === 'video' ? 'mp4' : 'jpg');
+    const suffix = isLive ? '_live' : '';
+    const filename =
+      totalCount > 1
+        ? `${baseFilePrefix}_${idx + 1}${suffix}.${ext}`
+        : `${baseFilePrefix}${suffix}.${ext}`;
+
+    return {
+      variant: chosen,
+      isLive,
+      ext,
+      filename,
+    };
+  }
+
   function renderResult(data) {
-    resultSection.classList.remove('hidden');
+    resultSection.classList.remove('hidden', 'is-loading');
 
     authorAvatar.referrerPolicy = 'no-referrer';
     authorAvatar.src =
       data.author?.avatar ||
-      'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="60" height="60"><rect width="100%" height="100%" fill="%23334155"/></svg>';
+      'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect width="100%" height="100%" fill="%23e5e5ea"/></svg>';
     authorAvatar.onerror = () => {
       if (data.author?.avatar && !authorAvatar.dataset.proxied) {
         authorAvatar.dataset.proxied = '1';
@@ -632,12 +880,8 @@
     };
     authorName.textContent = data.author?.name || '创作者';
     authorHandle.textContent = data.author?.username || '';
-
     platformBadge.textContent =
       data.platformName || (data.platform || '').toUpperCase();
-    platformBadge.className =
-      'platform-badge ' + getBadgeClass(data.platform);
-
     mediaTitle.textContent = data.title || '';
 
     const baseFilePrefix = `${data.platform}_${sanitizeFilename(
@@ -646,41 +890,62 @@
     )}`;
 
     const items = data.mediaItems || [];
-    const liveItems = items.filter(
-      (it) => it.type === 'livephoto' || Boolean(it.liveVideoUrl)
+    const resolvedItems = items.map((item, idx) =>
+      resolveItemPrimary(item, idx, items.length, baseFilePrefix)
     );
-    if (liveItems.length > 0) {
-      batchDownloadBtn.innerHTML = `🔊 一键下载全部带声音实况 ( <span id="batchCount">${liveItems.length}</span> )`;
-      batchDownloadBtn.classList.remove('hidden');
-      batchDownloadBtn.onclick = () => {
-        liveItems.forEach((item, idx) => {
-          const liveVar =
-            item.variants?.find((v) => v.isLiveVideo) ||
-            item.variants?.[0] || {
-              url: item.liveVideoUrl || item.url,
-              ext: 'mp4',
+
+    const hasAnyLive = items.some((it) => Boolean(it.liveVideoUrl));
+
+    if (items.length > 1) {
+      batchPhotosBtn.innerHTML = hasAnyLive
+        ? `${ICONS.livePhoto}<span>全部存相册 · 含实况 (${items.length})</span>`
+        : `${ICONS.photos}<span>全部保存到相册 (${items.length})</span>`;
+      batchPhotosBtn.classList.remove('hidden');
+      batchPhotosBtn.onclick = () => {
+        saveItemsToMacPhotos(
+          items.map((it, idx) => {
+            const r = resolvedItems[idx];
+            const baseName = `${baseFilePrefix}_${idx + 1}`;
+            return {
+              url: it.liveVideoUrl ? it.url : r.variant.url,
+              liveVideoUrl: it.liveVideoUrl || null,
+              type: it.type,
+              filename: it.liveVideoUrl ? `${baseName}.HEIC` : r.filename,
             };
-          const fname = `${baseFilePrefix}_实况带声音_${idx + 1}.${
-            liveVar.ext || 'mp4'
-          }`;
-          setTimeout(() => {
-            triggerDownload(buildProxyUrl(liveVar.url, fname, 'attachment'));
-          }, idx * 450);
-        });
+          }),
+          batchPhotosBtn
+        );
       };
-    } else if (items.length > 1) {
-      batchDownloadBtn.innerHTML = `📦 一键保存全部 ( <span id="batchCount">${items.length}</span> )`;
+
+      batchAirDropBtn.innerHTML = `${ICONS.airdrop}<span>全部隔空传送 (${items.length})</span>`;
+      batchAirDropBtn.classList.remove('hidden');
+      batchAirDropBtn.onclick = () => {
+        triggerAirDrop(
+          resolvedItems.map((r) => ({
+            url: r.variant.url,
+            filename: r.filename,
+            ext: r.ext,
+          })),
+          batchAirDropBtn
+        );
+      };
+
+      batchDownloadBtn.innerHTML = `${ICONS.download}<span>全部下载 (${items.length})</span>`;
       batchDownloadBtn.classList.remove('hidden');
       batchDownloadBtn.onclick = () => {
-        items.forEach((item, idx) => {
-          const best = item.variants?.[0] || { url: item.url, ext: 'jpg' };
-          const fname = `${baseFilePrefix}_${idx + 1}.${best.ext || 'jpg'}`;
+        resolvedItems.forEach((r, idx) => {
           setTimeout(() => {
-            triggerDownload(buildProxyUrl(best.url, fname, 'attachment'));
-          }, idx * 450);
+            triggerDownload(
+              buildProxyUrl(r.variant.url, r.filename, 'attachment'),
+              r.filename
+            );
+          }, idx * 420);
         });
+        showToast(`开始下载 ${items.length} 项文件`);
       };
     } else {
+      batchPhotosBtn.classList.add('hidden');
+      batchAirDropBtn.classList.add('hidden');
       batchDownloadBtn.classList.add('hidden');
     }
 
@@ -688,54 +953,31 @@
       musicDownloadBtn.classList.remove('hidden');
       musicDownloadBtn.onclick = () => {
         triggerDownload(
-          buildProxyUrl(data.musicUrl, `${baseFilePrefix}_BGM.mp3`, 'attachment')
+          buildProxyUrl(data.musicUrl, `${baseFilePrefix}_BGM.mp3`, 'attachment'),
+          `${baseFilePrefix}_BGM.mp3`,
+          musicDownloadBtn
         );
       };
     } else {
       musicDownloadBtn.classList.add('hidden');
     }
 
-    if (data.cover) {
-      coverDownloadBtn.classList.remove('hidden');
-      coverDownloadBtn.onclick = () => {
-        triggerDownload(
-          buildProxyUrl(
-            data.cover,
-            `${baseFilePrefix}_cover.jpg`,
-            'attachment'
-          )
-        );
-      };
-    } else {
-      coverDownloadBtn.classList.add('hidden');
-    }
-
     mediaGrid.innerHTML = '';
+    mediaGrid.classList.toggle('single-item', items.length <= 1);
 
     items.forEach((item, idx) => {
+      const resolved = resolvedItems[idx];
+      const v = resolved.variant;
+      const ext = resolved.ext;
+      const dlFilename = resolved.filename;
+      const proxyDownloadUrl = buildProxyUrl(v.url, dlFilename, 'attachment');
+      const isLivePhoto = item.type === 'livephoto' || Boolean(item.liveVideoUrl);
+
       const card = document.createElement('div');
       card.className = 'media-item-card';
 
       const previewBox = document.createElement('div');
       previewBox.className = 'media-preview-box';
-
-      const tag = document.createElement('span');
-      tag.className = 'media-type-tag';
-      const isLivePhoto = item.type === 'livephoto' || Boolean(item.liveVideoUrl);
-
-      if (isLivePhoto) {
-        tag.textContent =
-          items.length > 1 ? `📸 实况图 #${idx + 1}` : '📸 实况 LivePhoto';
-      } else if (item.type === 'video') {
-        tag.textContent =
-          items.length > 1 ? `🎬 视频 #${idx + 1}` : '🎬 无水印原画视频';
-      } else if (item.type === 'gif') {
-        tag.textContent = '🎞️ 动图 GIF (MP4)';
-      } else {
-        tag.textContent =
-          items.length > 1 ? `🖼️ 无损原图 #${idx + 1}` : '🖼️ 无损原图';
-      }
-      previewBox.appendChild(tag);
 
       if (item.type === 'video' || item.type === 'gif') {
         const videoEl = document.createElement('video');
@@ -757,7 +999,7 @@
         const imgEl = document.createElement('img');
         imgEl.loading = 'lazy';
         imgEl.referrerPolicy = 'no-referrer';
-        imgEl.alt = `Media ${idx + 1}`;
+        imgEl.alt = `媒体预览 ${idx + 1}`;
         imgEl.src = item.url;
         imgEl.onerror = () => {
           if (!imgEl.dataset.proxied) {
@@ -767,7 +1009,6 @@
         };
         previewBox.appendChild(imgEl);
 
-        // If Live Photo, add interactive video overlay + LIVE badge with sound
         if (isLivePhoto && item.liveVideoUrl) {
           const liveVideoEl = document.createElement('video');
           liveVideoEl.className = 'livephoto-video-overlay';
@@ -785,7 +1026,7 @@
           liveBadge.type = 'button';
           liveBadge.className = 'live-photo-badge';
           liveBadge.innerHTML =
-            '<span class="live-rings"></span><span>🔊 LIVE 实况 · 点击播放原声</span>';
+            '<span class="live-rings"></span><span>LIVE</span>';
 
           let playing = false;
           const toggleLive = (forceState) => {
@@ -793,7 +1034,7 @@
             if (playing) {
               previewBox.classList.add('is-playing-live');
               liveBadge.innerHTML =
-                '<span class="live-rings"></span><span>🔊 LIVE 原声播放中 (点击暂停)</span>';
+                '<span class="live-rings"></span><span>LIVE 播放中</span>';
               liveVideoEl.muted = false;
               liveVideoEl.currentTime = 0;
               liveVideoEl.play().catch(() => {
@@ -803,7 +1044,7 @@
             } else {
               previewBox.classList.remove('is-playing-live');
               liveBadge.innerHTML =
-                '<span class="live-rings"></span><span>🔊 LIVE 实况 · 点击播放原声</span>';
+                '<span class="live-rings"></span><span>LIVE</span>';
               liveVideoEl.pause();
             }
           };
@@ -822,131 +1063,105 @@
         }
       }
 
-      const infoBody = document.createElement('div');
-      infoBody.className = 'media-info-body';
+      const footer = document.createElement('div');
+      footer.className = 'media-card-footer';
 
-      const variantsList = document.createElement('div');
-      variantsList.className = 'variants-list';
+      const specRow = document.createElement('div');
+      specRow.className = 'media-spec-row';
 
-      const allVariants = item.variants || [
-        {
-          label: '无损原件 (Lossless)',
-          quality: 'Original',
-          url: item.url,
-          ext: item.type === 'video' ? 'mp4' : 'jpg',
-          isBest: true,
-        },
-      ];
-      // 只保留一个下载项：实况 → 带声音动态原片(mp4)；其余 → 最佳原件
-      const liveVariant = allVariants.find(
-        (v) => v.isLiveVideo && (v.ext || 'mp4') === 'mp4'
-      );
-      const variants = [liveVariant || allVariants[0]];
+      const specText = document.createElement('span');
+      specText.className = 'media-spec-text';
+      const kindLabel = isLivePhoto
+        ? '实况'
+        : item.type === 'video'
+        ? '视频'
+        : item.type === 'gif'
+        ? '动图'
+        : '原图';
+      specText.textContent = `${kindLabel} · ${ext.toUpperCase()}`;
 
-      variants.forEach((v, vIdx) => {
-        const row = document.createElement('div');
-        row.className =
-          'variant-row' +
-          (v.isLiveVideo
-            ? ' live-variant'
-            : v.isBest || vIdx === 0
-            ? ' best-variant'
-            : '');
+      const indexText = document.createElement('span');
+      indexText.className = 'media-index-text';
+      indexText.textContent = items.length > 1 ? `${idx + 1} / ${items.length}` : (v.quality || '无损无水印');
 
-        const meta = document.createElement('div');
-        meta.className = 'variant-meta';
+      specRow.appendChild(specText);
+      specRow.appendChild(indexText);
 
-        const labelEl = document.createElement('div');
-        labelEl.className = 'variant-label';
-        labelEl.textContent = v.label;
+      const actionsRow = document.createElement('div');
+      actionsRow.className = 'media-actions-row';
 
-        if (v.isLiveVideo) {
-          const pill = document.createElement('span');
-          pill.className = 'live-pill';
-          pill.textContent = '🔊 含原声实况';
-          labelEl.appendChild(pill);
-        } else if (v.isBest || vIdx === 0) {
-          const pill = document.createElement('span');
-          pill.className = 'lossless-pill';
-          pill.textContent = '无损无水印';
-          labelEl.appendChild(pill);
-        }
+      const dlBtn = document.createElement('a');
+      dlBtn.className = 'btn-action btn-download';
+      dlBtn.href = proxyDownloadUrl;
+      dlBtn.setAttribute('download', dlFilename);
+      dlBtn.innerHTML = `${ICONS.download}<span>下载</span>`;
+      dlBtn.onclick = (e) => {
+        e.preventDefault();
+        triggerDownload(proxyDownloadUrl, dlFilename, dlBtn);
+      };
 
-        const qualEl = document.createElement('div');
-        qualEl.className = 'variant-quality';
-        qualEl.textContent = v.quality || v.ext?.toUpperCase() || '';
+      const photosBtn = document.createElement('button');
+      photosBtn.type = 'button';
+      photosBtn.className = 'btn-photos';
+      photosBtn.innerHTML = isLivePhoto
+        ? `${ICONS.livePhoto}<span>存相册 · 实况</span>`
+        : `${ICONS.photos}<span>保存到相册</span>`;
+      photosBtn.onclick = () => {
+        const photoItemUrl = isLivePhoto ? item.url : v.url;
+        const photoFilename = isLivePhoto
+          ? `${items.length > 1 ? `${baseFilePrefix}_${idx + 1}` : baseFilePrefix}.HEIC`
+          : dlFilename;
+        saveItemsToMacPhotos(
+          [
+            {
+              url: photoItemUrl,
+              liveVideoUrl: item.liveVideoUrl || null,
+              type: item.type,
+              filename: photoFilename,
+            },
+          ],
+          photosBtn
+        );
+      };
 
-        meta.appendChild(labelEl);
-        meta.appendChild(qualEl);
+      const shareMobileBtn = document.createElement('button');
+      shareMobileBtn.type = 'button';
+      shareMobileBtn.className = 'btn-apple-secondary';
+      shareMobileBtn.innerHTML = `${ICONS.mobileSave}<span>存到手机</span>`;
+      shareMobileBtn.onclick = () => {
+        shareOrSaveToMobilePhotos(
+          proxyDownloadUrl,
+          dlFilename,
+          ext,
+          shareMobileBtn
+        );
+      };
 
-        const btns = document.createElement('div');
-        btns.className = 'variant-btns';
+      const airDropBtn = document.createElement('button');
+      airDropBtn.type = 'button';
+      airDropBtn.className = 'btn-airdrop';
+      airDropBtn.innerHTML = `${ICONS.airdrop}<span>隔空传送</span>`;
+      airDropBtn.onclick = () => {
+        triggerAirDrop(
+          [{ url: v.url, filename: dlFilename, ext }],
+          airDropBtn
+        );
+      };
 
-        const ext = v.ext || (item.type === 'video' ? 'mp4' : 'jpg');
-        const suffix = v.isLiveVideo ? '_live' : '';
-        const dlFilename =
-          items.length > 1
-            ? `${baseFilePrefix}_${idx + 1}${suffix}.${ext}`
-            : `${baseFilePrefix}${suffix}.${ext}`;
-        const proxyDownloadUrl = buildProxyUrl(v.url, dlFilename, 'attachment');
+      actionsRow.appendChild(dlBtn);
+      actionsRow.appendChild(photosBtn);
+      actionsRow.appendChild(shareMobileBtn);
+      actionsRow.appendChild(airDropBtn);
 
-        const copyBtn = document.createElement('button');
-        copyBtn.type = 'button';
-        copyBtn.className = 'btn-copy-url';
-        copyBtn.textContent = '复制直链';
-        copyBtn.onclick = async () => {
-          try {
-            await navigator.clipboard.writeText(v.url);
-            copyBtn.textContent = '已复制 ✓';
-            setTimeout(() => {
-              copyBtn.textContent = '复制直链';
-            }, 1500);
-          } catch (_) {}
-        };
+      footer.appendChild(specRow);
+      footer.appendChild(actionsRow);
 
-        const shareMobileBtn = document.createElement('button');
-        shareMobileBtn.type = 'button';
-        shareMobileBtn.className = 'btn-share-mobile';
-        shareMobileBtn.textContent = v.isLiveVideo
-          ? '📲 实况存手机相册'
-          : '📲 存入手机相册';
-        shareMobileBtn.onclick = () => {
-          shareOrSaveToMobilePhotos(
-            proxyDownloadUrl,
-            dlFilename,
-            ext,
-            shareMobileBtn
-          );
-        };
-
-        const dlBtn = document.createElement('a');
-        dlBtn.className = 'btn-download';
-        dlBtn.href = proxyDownloadUrl;
-        dlBtn.setAttribute('download', dlFilename);
-        dlBtn.onclick = (e) => {
-          e.preventDefault();
-          triggerDownload(proxyDownloadUrl, dlFilename, dlBtn);
-        };
-        dlBtn.innerHTML = v.isLiveVideo
-          ? `🔊 下载带声音 .${ext}`
-          : `⬇ 下载 .${ext}`;
-
-        btns.appendChild(shareMobileBtn);
-        btns.appendChild(dlBtn);
-
-        row.appendChild(meta);
-        row.appendChild(btns);
-        variantsList.appendChild(row);
-      });
-
-      infoBody.appendChild(variantsList);
       card.appendChild(previewBox);
-      card.appendChild(infoBody);
+      card.appendChild(footer);
       mediaGrid.appendChild(card);
     });
   }
 
-  // Local History Management
   function loadHistory() {
     try {
       return JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]');
@@ -976,7 +1191,7 @@
   }
 
   function renderHistory() {
-    const list = loadHistory();
+    const list = loadHistory().slice(0, 6);
     if (list.length === 0) {
       historySection.classList.add('hidden');
       return;
@@ -994,7 +1209,7 @@
       thumb.referrerPolicy = 'no-referrer';
       thumb.src =
         entry.cover ||
-        'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="44" height="44"><rect width="100%" height="100%" fill="%231e293b"/></svg>';
+        'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect width="100%" height="100%" fill="%23e5e5ea"/></svg>';
       thumb.onerror = () => {
         if (entry.cover && !thumb.dataset.proxied) {
           thumb.dataset.proxied = '1';
@@ -1011,9 +1226,7 @@
 
       const sub = document.createElement('div');
       sub.className = 'history-sub';
-      sub.textContent = `${entry.platformName} · ${
-        entry.author?.name || ''
-      } · ${entry.mediaItems?.length || 1} 项媒体`;
+      sub.textContent = `${entry.platformName || ''} · ${entry.mediaItems?.length || 1} 项`;
 
       meta.appendChild(title);
       meta.appendChild(sub);
@@ -1032,13 +1245,14 @@
   clearHistoryBtn.addEventListener('click', () => {
     localStorage.removeItem(HISTORY_KEY);
     renderHistory();
+    showToast('已清空最近记录');
   });
 
   parseForm.addEventListener('submit', async (e) => {
     e.preventDefault();
     const raw = urlInput.value.trim();
     if (!raw) {
-      showError('请先粘贴 抖音 / TikTok / 小红书 / X / Instagram / 得物 / B站 的分享口令或链接');
+      showError('请先粘贴分享口令或链接');
       urlInput.focus();
       return;
     }
@@ -1049,7 +1263,6 @@
     try {
       let parsedData = null;
 
-      // On GitHub Pages, try ultra-fast direct browser CORS API first for TikTok & X
       if (isStaticPagesHost && /tiktok\.com|x\.com|twitter\.com/i.test(raw)) {
         try {
           parsedData = await parseClientSideFallback(raw);
@@ -1129,6 +1342,7 @@
 
       renderResult(parsedData);
       saveToHistory(parsedData);
+      showToast('提取完成');
     } catch (err) {
       showError(err.message);
     } finally {
@@ -1136,7 +1350,6 @@
     }
   });
 
-  // Public Tunnel & Mobile QR Code Modal Logic
   async function fetchServerStatus() {
     if (isStaticPagesHost) {
       await refreshDynamicTunnelConfig();
@@ -1161,13 +1374,7 @@
         const primaryUrl =
           data.publicUrl || data.lanUrl || window.location.origin;
 
-        if (data.publicUrl) {
-          publicUrlBanner.classList.remove('hidden');
-          bannerPublicLink.href = data.publicUrl;
-          bannerPublicLink.textContent = data.publicUrl;
-        }
-
-        modalPublicUrl.value = data.publicUrl || '正在生成公网隧道...';
+        modalPublicUrl.value = data.publicUrl || '正在生成公网隧道…';
         modalLanUrl.value = data.lanUrl || window.location.origin;
         qrCodeImg.src = `https://api.qrserver.com/v1/create-qr-code/?size=220x220&margin=8&data=${encodeURIComponent(
           primaryUrl
@@ -1179,33 +1386,29 @@
 
   function openMobileModal() {
     fetchServerStatus();
-    mobileModal.classList.remove('hidden');
+    mobileModal.classList.add('open');
+  }
+
+  function closeMobileModal() {
+    mobileModal.classList.remove('open');
   }
 
   mobileAccessBtn.addEventListener('click', openMobileModal);
-  showQrModalBtn.addEventListener('click', openMobileModal);
-  closeModalBtn.addEventListener('click', () => {
-    mobileModal.classList.add('hidden');
-  });
+  closeModalBtn.addEventListener('click', closeMobileModal);
   mobileModal.addEventListener('click', (e) => {
-    if (e.target === mobileModal) mobileModal.classList.add('hidden');
+    if (e.target === mobileModal) closeMobileModal();
   });
-
-  copyPublicUrlBtn.addEventListener('click', async () => {
-    const url = serverStatus.publicUrl || window.location.origin;
-    try {
-      await navigator.clipboard.writeText(url);
-      copyPublicUrlBtn.textContent = '已复制 ✓';
-      setTimeout(() => {
-        copyPublicUrlBtn.textContent = '复制公网链接';
-      }, 1500);
-    } catch (_) {}
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && mobileModal.classList.contains('open')) {
+      closeMobileModal();
+    }
   });
 
   modalCopyPublicBtn.addEventListener('click', async () => {
     try {
       await navigator.clipboard.writeText(modalPublicUrl.value);
-      modalCopyPublicBtn.textContent = '已复制 ✓';
+      modalCopyPublicBtn.textContent = '已复制';
+      showToast('公网地址已复制');
       setTimeout(() => {
         modalCopyPublicBtn.textContent = '复制';
       }, 1500);
@@ -1215,7 +1418,8 @@
   modalCopyLanBtn.addEventListener('click', async () => {
     try {
       await navigator.clipboard.writeText(modalLanUrl.value);
-      modalCopyLanBtn.textContent = '已复制 ✓';
+      modalCopyLanBtn.textContent = '已复制';
+      showToast('局域网地址已复制');
       setTimeout(() => {
         modalCopyLanBtn.textContent = '复制';
       }, 1500);

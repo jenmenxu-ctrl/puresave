@@ -72,11 +72,11 @@ function decodeHtmlEntities(str) {
 function extractUrlFromText(input) {
   if (!input || typeof input !== 'string') return null;
   const trimmed = input.trim();
-  const urlMatch = trimmed.match(
-    /https?:\/\/[^\s"'<>，。！？；：）】\]）\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]+/i
+  const matches = trimmed.match(
+    /https?:\/\/[^\s"'<>，。！？；：）】\]）\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]+/gi
   );
-  if (urlMatch) {
-    return urlMatch[0].replace(/[.,!?;:)'"\]）】>]+$/, '');
+  if (matches && matches.length > 0) {
+    return matches[matches.length - 1].replace(/[.,!?;:)'"\]）】>]+$/, '');
   }
   if (/^\d{18,20}$/.test(trimmed)) {
     return `https://www.iesdouyin.com/share/video/${trimmed}/`;
@@ -263,91 +263,95 @@ async function parseDouyin(inputUrl) {
   }
 
   let overseasFiltered = false;
+  let auditBlocked = false;
 
   if (awemeId) {
     const preferNote = /\/note\/|\/slides\//i.test(resolvedUrl);
+    const ttwidCookie = await getDouyinTtwid(false);
+    let fallbackGalleryResult = null;
 
-    // Engine 0: Direct Domestic China Interface (en0) SSR Extractor (bypasses TUN/Fake-IP US proxy)
+    // Engine 1 (Primary): iesdouyin mobile share page _ROUTER_DATA with ttwid visitor cookie
     try {
-      const directResult = await fetchDouyinViaDirectChinaSSR(
-        awemeId,
-        preferNote
-      );
-      if (directResult) {
-        return directResult;
+      const shareResult = await fetchDouyinSharePage(awemeId, preferNote);
+      if (shareResult.overseasFiltered) {
+        overseasFiltered = true;
       }
-    } catch (directErr) {
-      console.warn('Direct China SSR extractor warning:', directErr.message);
-    }
+      if (shareResult.auditBlocked) {
+        auditBlocked = true;
+      }
+      if (shareResult.item) {
+        const parsed1 = await formatDouyinRouterItem(shareResult.item, awemeId);
+        if (parsed1?.type === 'livephoto' || parsed1?.type === 'video') {
+          return parsed1;
+        }
+        if (parsed1) fallbackGalleryResult = parsed1;
+      }
+    } catch (_) {}
 
-    // Engine 1A: Try slidesinfo endpoint (used for 图文 / 实况图集 notes)
+    // Engine 2: slidesinfo endpoint (used for 图文 / 实况图集 notes)
     try {
       const slidesUrl = `https://www.iesdouyin.com/web/api/v2/aweme/slidesinfo/?reflow_source=reflow_page&aweme_ids=%5B${awemeId}%5D&request_source=200`;
       const sJson = await fetchDomesticJson(slidesUrl, {
         'User-Agent': MOBILE_UA,
         Accept: 'application/json',
         Referer: `https://www.iesdouyin.com/share/note/${awemeId}/`,
+        ...(ttwidCookie ? { Cookie: ttwidCookie } : {}),
       });
       if (
         Array.isArray(sJson?.aweme_details) &&
         sJson.aweme_details.length > 0
       ) {
-        return await formatDouyinRouterItem(sJson.aweme_details[0], awemeId);
+        const parsed2 = await formatDouyinRouterItem(sJson.aweme_details[0], awemeId);
+        if (parsed2?.type === 'livephoto' || parsed2?.type === 'video') {
+          return parsed2;
+        }
+        if (parsed2 && !fallbackGalleryResult) fallbackGalleryResult = parsed2;
       }
-      if (
-        Array.isArray(sJson?.filter_list) &&
-        sJson.filter_list.length > 0
-      ) {
-        overseasFiltered = true;
+      if (Array.isArray(sJson?.filter_list) && sJson.filter_list.length > 0) {
+        const hasAuditReason = sJson.filter_list.some((f) => f?.reason === 8);
+        if (hasAuditReason) {
+          auditBlocked = true;
+        } else if (preferNote) {
+          overseasFiltered = true;
+        }
       }
     } catch (_) {}
 
-    // Engine 1B: Try iesdouyin mobile share page _ROUTER_DATA
-    for (const shareType of ['video', 'note']) {
-      try {
-        const sharePageUrl = `https://www.iesdouyin.com/share/${shareType}/${awemeId}/`;
-        const res = await fetch(sharePageUrl, {
-          headers: {
-            'User-Agent': MOBILE_UA,
-            Accept:
-              'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-            'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-          },
-        });
-        const html = await res.text();
-        if (html.includes('"isMainland":false')) {
-          overseasFiltered = true;
+    // Engine 3: Direct Domestic China Interface (en0) SSR Extractor (bypasses TUN/Fake-IP US proxy)
+    try {
+      const directResult = await fetchDouyinViaDirectChinaSSR(
+        awemeId,
+        preferNote
+      );
+      if (directResult) {
+        if (directResult.type === 'livephoto' || directResult.type === 'video') {
+          return directResult;
         }
-        const routerMatch = html.match(
-          /window\._ROUTER_DATA\s*=\s*(\{[\s\S]*?\})<\/script>/
-        );
+        if (!fallbackGalleryResult) fallbackGalleryResult = directResult;
+      }
+    } catch (directErr) {
+      console.warn('Direct China SSR extractor warning:', directErr.message);
+    }
 
-        if (routerMatch && routerMatch[1]) {
-          const routerData = JSON.parse(routerMatch[1]);
-          const loaderData = routerData.loaderData || {};
-          for (const key of Object.keys(loaderData)) {
-            const pageData = loaderData[key];
-            const itemList =
-              pageData?.videoInfoRes?.item_list ||
-              pageData?.slidesInfoRes?.aweme_details;
-            if (Array.isArray(itemList) && itemList.length > 0) {
-              return await formatDouyinRouterItem(itemList[0], awemeId);
-            }
-          }
-        }
-      } catch (_) {}
+    if (fallbackGalleryResult) {
+      return fallbackGalleryResult;
     }
   }
 
-  // Engine 2: TikWM HD API (with automatic retry if rate-limited)
+  // Engine 4: TikWM HD API (with automatic retry if rate-limited)
   try {
     return await parseViaTikwm(inputUrl, 'douyin', awemeId);
   } catch (err) {
+    if (auditBlocked) {
+      throw new Error(
+        `该抖音作品 (ID: ${awemeId}) 已被作者设为私密、删除或审核限制，暂时无法读取`
+      );
+    }
     if (overseasFiltered) {
       throw new Error(
         HAS_DARWIN_EN0
-          ? `抖音官方对该图文作品 (ID: ${awemeId}) 启用了海外节点访问限制 (filter_reason: 8)。请确认本地 Wi-Fi (en0) 已连接国内网络。`
-          : `当前连接的是海外云端节点，抖音对该图文作品 (ID: ${awemeId}) 启用了地区访问限制 (filter_reason: 8)。请确认电脑端 PureSave 保持开机在线（自动走国内穿透隧道）后重试。`
+          ? `抖音官方对该作品 (ID: ${awemeId}) 启用了海外节点访问限制。请确认本地 Wi-Fi (en0) 已连接国内网络。`
+          : `当前连接的是海外云端节点，抖音对该作品 (ID: ${awemeId}) 启用了地区访问限制。请确认电脑端 PureSave 保持开机在线（自动走国内穿透隧道）后重试。`
       );
     }
     throw err;
@@ -359,9 +363,185 @@ const HAS_DARWIN_EN0 = os.platform() === 'darwin' && Boolean(os.networkInterface
 
 function isDomesticChinaHost(hostname) {
   if (!HAS_DARWIN_EN0) return false;
-  return /(\.|^)(douyin|douyinvod|douyinpic|iesdouyin|byteimg|bytedance|snssdk|amemv|pstatp|ixigua|xiaohongshu|xhscdn|xhslink|rednote|dewu|poizon|duapp|shizhuang-inc|dw4|bilibili|b23|bili2233|bilivideo|hdslb|biliapi)\./i.test(
+  return /(\.|^)(douyin|douyinvod|douyincdn|douyinpic|iesdouyin|byteimg|bytedance|bytetos|zjcdn|toutiaovod|ixiguavod|snssdk|amemv|pstatp|ixigua|xiaohongshu|xhscdn|xhslink|rednote|dewu|poizon|duapp|shizhuang-inc|dw4|bilibili|b23|bili2233|bilivideo|hdslb|biliapi)\./i.test(
     hostname || ''
   );
+}
+
+let cachedDouyinTtwid = { cookie: '', ts: 0 };
+
+async function getDouyinTtwid(forceRefresh = false) {
+  if (
+    !forceRefresh &&
+    cachedDouyinTtwid.cookie &&
+    Date.now() - cachedDouyinTtwid.ts < 30 * 60 * 1000
+  ) {
+    return cachedDouyinTtwid.cookie;
+  }
+
+  const payload = JSON.stringify({
+    region: 'cn',
+    aid: 1768,
+    needFid: false,
+    service: 'www.ixigua.com',
+    migrate_info: { ticket: '', source: 'node' },
+    cbUrlProtocol: 'https',
+    union: true,
+  });
+
+  if (HAS_DARWIN_EN0) {
+    try {
+      const realIps = await resolveChinaDomesticIps('ttwid.bytedance.com');
+      const args = [
+        '-s',
+        '-i',
+        '--http1.1',
+        '--connect-timeout',
+        '4',
+        '--max-time',
+        '8',
+      ];
+      if (realIps.length > 0) {
+        args.push(
+          '--interface',
+          'en0',
+          '--resolve',
+          `ttwid.bytedance.com:443:${realIps[0]}`
+        );
+      }
+      args.push(
+        '-X',
+        'POST',
+        '-H',
+        'Content-Type: application/json',
+        '-H',
+        `User-Agent: ${DESKTOP_UA}`,
+        '--data',
+        payload,
+        'https://ttwid.bytedance.com/ttwid/union/register/'
+      );
+      const out = await runCurl(args);
+      const m = out.match(/set-cookie:\s*(ttwid=[^;\r\n]+)/i);
+      if (m && m[1]) {
+        cachedDouyinTtwid = { cookie: m[1].trim(), ts: Date.now() };
+        return cachedDouyinTtwid.cookie;
+      }
+    } catch (_) {}
+  }
+
+  try {
+    const res = await fetch('https://ttwid.bytedance.com/ttwid/union/register/', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': DESKTOP_UA,
+      },
+      body: payload,
+      signal: AbortSignal.timeout(8000),
+    });
+    const setCookie = res.headers.get('set-cookie') || '';
+    const m = setCookie.match(/(ttwid=[^;\r\n]+)/i);
+    if (m && m[1]) {
+      cachedDouyinTtwid = { cookie: m[1].trim(), ts: Date.now() };
+      return cachedDouyinTtwid.cookie;
+    }
+  } catch (_) {}
+
+  return cachedDouyinTtwid.cookie || '';
+}
+
+async function fetchDomesticText(url, headers = {}) {
+  if (HAS_DARWIN_EN0) {
+    try {
+      const u = new URL(url);
+      const realIps = await resolveChinaDomesticIps(u.hostname);
+      if (realIps.length > 0) {
+        const port = u.port || (u.protocol === 'https:' ? '443' : '80');
+        const args = [
+          '-s',
+          '-L',
+          '--http1.1',
+          '--connect-timeout',
+          '4',
+          '--max-time',
+          '10',
+          '--interface',
+          'en0',
+          '--resolve',
+          `${u.hostname}:${port}:${realIps[0]}`,
+        ];
+        for (const [k, v] of Object.entries(headers)) {
+          if (v) args.push('-H', `${k}: ${v}`);
+        }
+        args.push(url);
+        const raw = await runCurl(args);
+        if (raw) return raw;
+      }
+    } catch (_) {}
+  }
+
+  const res = await fetch(url, {
+    headers,
+    signal: AbortSignal.timeout(10000),
+  });
+  return await res.text();
+}
+
+async function fetchDouyinSharePage(awemeId, preferNote = false) {
+  let ttwidCookie = await getDouyinTtwid(false);
+  const shareTypes = preferNote ? ['note', 'video'] : ['video', 'note'];
+  let overseasFiltered = false;
+  let auditBlocked = false;
+  let retriedRefresh = false;
+
+  for (const shareType of shareTypes) {
+    const sharePageUrl = `https://www.iesdouyin.com/share/${shareType}/${awemeId}/`;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const html = await fetchDomesticText(sharePageUrl, {
+          'User-Agent': MOBILE_UA,
+          Accept:
+            'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+          ...(ttwidCookie ? { Cookie: ttwidCookie } : {}),
+        });
+        if (html.includes('"isMainland":false')) {
+          overseasFiltered = true;
+        }
+        const routerMatch = html.match(
+          /window\._ROUTER_DATA\s*=\s*(\{[\s\S]*?\})\s*;?\s*<\/script>/
+        );
+        if (routerMatch && routerMatch[1]) {
+          const routerData = JSON.parse(routerMatch[1]);
+          const loaderData = routerData.loaderData || {};
+          for (const key of Object.keys(loaderData)) {
+            const pageData = loaderData[key];
+            const itemList =
+              pageData?.videoInfoRes?.item_list ||
+              pageData?.slidesInfoRes?.aweme_details;
+            if (Array.isArray(itemList) && itemList.length > 0) {
+              return { item: itemList[0], overseasFiltered: false, auditBlocked: false };
+            }
+            const filterList = pageData?.videoInfoRes?.filter_list || [];
+            if (
+              Array.isArray(filterList) &&
+              filterList.some((f) => f?.filter_reason === 'status_audit_not_pass')
+            ) {
+              auditBlocked = true;
+            }
+          }
+          if (!retriedRefresh) {
+            retriedRefresh = true;
+            ttwidCookie = await getDouyinTtwid(true);
+            continue;
+          }
+        }
+      } catch (_) {}
+      break;
+    }
+  }
+
+  return { item: null, overseasFiltered, auditBlocked };
 }
 
 /**
@@ -497,14 +677,17 @@ async function fetchDouyinViaDirectChinaSSR(awemeId, preferNote = false) {
 
       if (!signature) continue;
 
+      const cachedTtwid = cachedDouyinTtwid.cookie ? `; ${cachedDouyinTtwid.cookie}` : '';
       const step2Html = await runCurl([
         ...baseCurlArgs,
         '-H',
         `User-Agent: ${DESKTOP_UA}`,
         '-H',
-        `Cookie: __ac_nonce=${nonce}; __ac_signature=${signature}; __ac_referer=__ac_blank`,
+        `Cookie: __ac_nonce=${nonce}; __ac_signature=${signature}; __ac_referer=__ac_blank${cachedTtwid}`,
         targetUrl,
       ]).catch(() => '');
+
+      if (step2Html.includes('验证码中间页')) break;
 
       const parsed = extractDouyinDetailFromHtml(step2Html, awemeId);
       if (parsed) return parsed;
@@ -623,9 +806,11 @@ function formatDouyinPaceDetail(detail, awemeId) {
       const bestImgUrl = jpegUrl || urls[urls.length - 1] || urls[0] || '';
 
       const rawLiveVideo =
-        img.video?.playAddr?.[0]?.src ||
-        img.video?.play_addr?.url_list?.[0] ||
-        img.video?.bitRateList?.[0]?.playAddr?.[0]?.src ||
+        cleanPaceVal(img.video?.playAddr?.[0]?.src, null) ||
+        cleanPaceVal(img.video?.playAddr?.[1]?.src, null) ||
+        cleanPaceVal(img.video?.play_addr?.url_list?.[0], null) ||
+        cleanPaceVal(img.video?.bitRateList?.[0]?.playAddr?.[0]?.src, null) ||
+        cleanPaceVal(img.video?.playApi, null) ||
         null;
       const liveVideoUrl =
         typeof rawLiveVideo === 'string' && rawLiveVideo.startsWith('http')
@@ -891,23 +1076,28 @@ async function formatDouyinRouterItem(item, awemeId) {
     ? `https://aweme.snssdk.com/aweme/v1/play/?video_id=${uri}&ratio=720p&line=0`
     : rawPlayUrl;
 
-  const resolvedCdnUrl = await resolveRedirectUrl(
-    rawPlayUrl || snssdk1080,
-    { 'User-Agent': MOBILE_UA },
-    3
-  );
+  const resolved1080 = snssdk1080
+    ? await resolveRedirectUrl(snssdk1080, { 'User-Agent': MOBILE_UA }, 3)
+    : '';
+  const resolvedFallback =
+    resolved1080 && resolved1080 !== snssdk1080
+      ? resolved1080
+      : rawPlayUrl
+      ? await resolveRedirectUrl(rawPlayUrl, { 'User-Agent': MOBILE_UA }, 3)
+      : snssdk1080;
 
+  const primaryUrl = resolvedFallback || snssdk1080 || rawPlayUrl;
   const variants = [
     {
-      label: '原画无损无水印 (Original Lossless)',
+      label: '原画无损无水印 (1080P Master)',
       quality: `${width}x${height} · 最高码率`,
-      url: resolvedCdnUrl || snssdk1080,
+      url: primaryUrl,
       ext: 'mp4',
       isBest: true,
     },
   ];
 
-  if (snssdk1080 && snssdk1080 !== resolvedCdnUrl) {
+  if (snssdk1080 && snssdk1080 !== primaryUrl) {
     variants.push({
       label: '1080P 官方直链源 (备用线路)',
       quality: '1080P Full HD',
@@ -915,7 +1105,15 @@ async function formatDouyinRouterItem(item, awemeId) {
       ext: 'mp4',
     });
   }
-  if (snssdk720) {
+  if (rawPlayUrl && rawPlayUrl !== primaryUrl && rawPlayUrl !== snssdk1080) {
+    variants.push({
+      label: '原片直链源 (备用)',
+      quality: 'HD 直出',
+      url: rawPlayUrl,
+      ext: 'mp4',
+    });
+  }
+  if (snssdk720 && snssdk720 !== primaryUrl) {
     variants.push({
       label: '720P 高清省流',
       quality: '720P HD',
@@ -938,7 +1136,7 @@ async function formatDouyinRouterItem(item, awemeId) {
       {
         index: 1,
         type: 'video',
-        url: resolvedCdnUrl || snssdk1080,
+        url: primaryUrl,
         thumbnail: cover,
         width,
         height,
@@ -2752,7 +2950,10 @@ function getRefererForHost(hostname) {
     h.includes('snssdk') ||
     h.includes('byte') ||
     h.includes('amemv') ||
-    h.includes('tikwm')
+    h.includes('tikwm') ||
+    h.includes('zjcdn') ||
+    h.includes('toutiaovod') ||
+    h.includes('ixiguavod')
   ) {
     return { referer: 'https://www.douyin.com/', ua: MOBILE_UA };
   }
@@ -2921,15 +3122,14 @@ function handleProxyStream(req, res, queryUrl) {
         const curlArgs = [
           '-s',
           '-i',
-          '--http1.1',
           '--connect-timeout',
           '4',
           '--max-time',
-          '120',
+          '1800',
           '--interface',
           'en0',
           '--resolve',
-          `${u.hostname}:${port}:${realIps[0]}`,
+          `${u.hostname}:${port}:${realIps.join(',')}`,
           '-H',
           `User-Agent: ${ua}`,
           '-H',
@@ -2947,15 +3147,24 @@ function handleProxyStream(req, res, queryUrl) {
         let redirected = false;
         let headerBuf = Buffer.alloc(0);
 
-        const onReqClose = () => {
-          curlProc.kill('SIGKILL');
+        const onResClose = () => {
+          if (!res.writableEnded) {
+            curlProc.kill('SIGKILL');
+          }
         };
-        req.once('close', onReqClose);
+        res.once('close', onResClose);
+
+        const writeWithBackpressure = (buf) => {
+          if (!res.write(buf)) {
+            curlProc.stdout.pause();
+            res.once('drain', () => curlProc.stdout.resume());
+          }
+        };
 
         curlProc.stdout.on('data', (chunk) => {
           if (redirected) return;
           if (headersParsed) {
-            res.write(chunk);
+            writeWithBackpressure(chunk);
             return;
           }
 
@@ -2992,7 +3201,7 @@ function handleProxyStream(req, res, queryUrl) {
               parsedHeaders.location
             ) {
               redirected = true;
-              req.removeListener('close', onReqClose);
+              res.removeListener('close', onResClose);
               curlProc.kill('SIGKILL');
               const nextUrl = new URL(
                 parsedHeaders.location,
@@ -3005,7 +3214,7 @@ function handleProxyStream(req, res, queryUrl) {
             headersParsed = true;
             sendResponseHeaders(statusCode, parsedHeaders);
             if (headerBuf.length > 0) {
-              res.write(headerBuf);
+              writeWithBackpressure(headerBuf);
               headerBuf = Buffer.alloc(0);
             }
             break;
@@ -3013,7 +3222,7 @@ function handleProxyStream(req, res, queryUrl) {
         });
 
         curlProc.on('close', () => {
-          req.removeListener('close', onReqClose);
+          res.removeListener('close', onResClose);
           if (redirected) return;
           if (!headersParsed && !res.headersSent) {
             nodeProxyFetch(urlToFetch, redirectsLeft);
@@ -3023,7 +3232,7 @@ function handleProxyStream(req, res, queryUrl) {
         });
 
         curlProc.on('error', () => {
-          req.removeListener('close', onReqClose);
+          res.removeListener('close', onResClose);
           if (!headersParsed && !res.headersSent) {
             nodeProxyFetch(urlToFetch, redirectsLeft);
           }
@@ -3037,6 +3246,400 @@ function handleProxyStream(req, res, queryUrl) {
   };
 
   proxyFetch(targetUrl);
+}
+
+/* ==========================================================================
+   6.5 MACOS AIRDROP TRANSFER HELPERS
+   ========================================================================== */
+
+const AIRDROP_TEMP_ROOT = path.join(os.tmpdir(), 'puresave-airdrop');
+const AIRDROP_DUO_APP = '/Applications/隔空秒传.app';
+
+function cleanupOldAirDropDirs() {
+  try {
+    if (!fs.existsSync(AIRDROP_TEMP_ROOT)) return;
+    const now = Date.now();
+    for (const entry of fs.readdirSync(AIRDROP_TEMP_ROOT)) {
+      const fullPath = path.join(AIRDROP_TEMP_ROOT, entry);
+      try {
+        const stat = fs.statSync(fullPath);
+        if (stat.isDirectory() && now - stat.mtimeMs > 30 * 60 * 1000) {
+          fs.rmSync(fullPath, { recursive: true, force: true });
+        }
+      } catch (_) {}
+    }
+  } catch (_) {}
+}
+
+function sanitizeAirDropFilename(rawName, index = 0) {
+  const base = path.basename(String(rawName || '').trim())
+    .replace(/[\x00-\x1f/\\:*?"<>|]+/g, '_')
+    .replace(/^\.+/, '');
+  const safe = base.slice(0, 120);
+  if (safe && safe !== '.' && safe !== '..') return safe;
+  return `puresave_media_${index + 1}.jpg`;
+}
+
+function downloadViaNodeToFile(urlToFetch, destPath, extraHeaders = {}, redirectsLeft = 5) {
+  return new Promise((resolve, reject) => {
+    if (redirectsLeft <= 0) {
+      return reject(new Error('媒体下载重定向次数过多'));
+    }
+    let u;
+    try {
+      u = new URL(urlToFetch);
+    } catch (_) {
+      return reject(new Error('无效的媒体地址'));
+    }
+
+    const client = u.protocol === 'https:' ? https : http;
+    const { referer, ua } = getRefererForHost(u.hostname);
+    const req = client.request(
+      u,
+      {
+        method: 'GET',
+        headers: {
+          'User-Agent': ua,
+          Accept: '*/*',
+          Referer: referer,
+          ...extraHeaders,
+          Host: u.host,
+        },
+        timeout: 60000,
+      },
+      (upstreamRes) => {
+        const status = upstreamRes.statusCode || 0;
+        if (status >= 300 && status < 400 && upstreamRes.headers.location) {
+          upstreamRes.resume();
+          const nextUrl = new URL(upstreamRes.headers.location, urlToFetch).toString();
+          downloadViaNodeToFile(nextUrl, destPath, extraHeaders, redirectsLeft - 1)
+            .then(resolve)
+            .catch(reject);
+          return;
+        }
+        if (status < 200 || status >= 300) {
+          upstreamRes.resume();
+          return reject(new Error(`上游返回状态 ${status}`));
+        }
+
+        const fileStream = fs.createWriteStream(destPath);
+        let settled = false;
+        const fail = (err) => {
+          if (settled) return;
+          settled = true;
+          try { fileStream.destroy(); } catch (_) {}
+          try { fs.rmSync(destPath, { force: true }); } catch (_) {}
+          reject(err);
+        };
+
+        upstreamRes.on('error', fail);
+        fileStream.on('error', fail);
+        fileStream.on('finish', () => {
+          if (settled) return;
+          settled = true;
+          try {
+            const stat = fs.statSync(destPath);
+            if (!stat.size) {
+              fs.rmSync(destPath, { force: true });
+              return reject(new Error('下载文件为空'));
+            }
+            resolve(destPath);
+          } catch (err) {
+            reject(err);
+          }
+        });
+        upstreamRes.pipe(fileStream);
+      }
+    );
+
+    req.on('timeout', () => {
+      req.destroy(new Error('下载媒体超时'));
+    });
+    req.on('error', (err) => {
+      try { fs.rmSync(destPath, { force: true }); } catch (_) {}
+      reject(err);
+    });
+    req.end();
+  });
+}
+
+async function downloadMediaToFile(targetUrl, destPath) {
+  let parsedTarget;
+  try {
+    parsedTarget = new URL(targetUrl);
+  } catch (_) {
+    throw new Error('媒体 URL 格式错误');
+  }
+
+  const { referer, ua } = getRefererForHost(parsedTarget.hostname);
+  const cachedCookieEntry = PROXY_COOKIE_CACHE.get(targetUrl);
+  const extraHeaders = {};
+  if (cachedCookieEntry && cachedCookieEntry.cookie) {
+    extraHeaders.Cookie = cachedCookieEntry.cookie;
+  }
+
+  if (isDomesticChinaHost(parsedTarget.hostname)) {
+    const realIps = await resolveChinaDomesticIps(parsedTarget.hostname);
+    if (realIps.length > 0) {
+      const port = parsedTarget.port || (parsedTarget.protocol === 'https:' ? '443' : '80');
+      const curlArgs = [
+        '-sS',
+        '-f',
+        '-L',
+        '--http1.1',
+        '--connect-timeout',
+        '6',
+        '--max-time',
+        '600',
+        '--interface',
+        'en0',
+        '--resolve',
+        `${parsedTarget.hostname}:${port}:${realIps[0]}`,
+        '-H',
+        `User-Agent: ${ua}`,
+        '-H',
+        `Referer: ${referer}`,
+        '-H',
+        'Accept: */*',
+      ];
+      if (extraHeaders.Cookie) {
+        curlArgs.push('-H', `Cookie: ${extraHeaders.Cookie}`);
+      }
+      curlArgs.push('-o', destPath, targetUrl);
+
+      try {
+        await new Promise((resolve, reject) => {
+          execFile('curl', curlArgs, { timeout: 610000 }, (err) => {
+            if (err) return reject(err);
+            resolve();
+          });
+        });
+        if (fs.existsSync(destPath) && fs.statSync(destPath).size > 0) {
+          return destPath;
+        }
+      } catch (_) {
+        try { fs.rmSync(destPath, { force: true }); } catch (__) {}
+      }
+    }
+  }
+
+  return downloadViaNodeToFile(targetUrl, destPath, extraHeaders, 5);
+}
+
+function triggerMacAirDrop(filePaths) {
+  return new Promise((resolve, reject) => {
+    if (fs.existsSync(AIRDROP_DUO_APP)) {
+      execFile('open', ['-a', AIRDROP_DUO_APP, ...filePaths], { timeout: 10000 }, (err) => {
+        if (err) return reject(new Error(`启动隔空秒传失败: ${err.message}`));
+        resolve('airdrop-duo');
+      });
+      return;
+    }
+
+    const swiftScript = `
+import AppKit
+let paths = Array(CommandLine.arguments.dropFirst())
+let urls = paths.map { URL(fileURLWithPath: $0) }
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+final class Runner: NSObject, NSApplicationDelegate, NSSharingServiceDelegate {
+    let urls: [URL]
+    init(urls: [URL]) { self.urls = urls }
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        guard let svc = NSSharingService(named: .sendViaAirDrop), svc.canPerform(withItems: urls) else {
+            NSApp.terminate(nil)
+            return
+        }
+        svc.delegate = self
+        svc.perform(withItems: urls)
+    }
+    func sharingService(_ sharingService: NSSharingService, didShareItems items: [Any]) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { NSApp.terminate(nil) }
+    }
+    func sharingService(_ sharingService: NSSharingService, didFailToShareItems items: [Any], error: Error) {
+        NSApp.terminate(nil)
+    }
+}
+let delegate = Runner(urls: urls)
+app.delegate = delegate
+app.run()
+`;
+    const child = spawn('swift', ['-e', swiftScript, ...filePaths], {
+      detached: true,
+      stdio: 'ignore',
+    });
+    child.unref();
+    resolve('macos-sheet');
+  });
+}
+
+/* ==========================================================================
+   6.6 MACOS PHOTOS IMPORT & LIVE PHOTO SYNTHESIS HELPERS
+   ========================================================================== */
+
+const LIVE_PHOTO_SYNTH_BIN = path.join(__dirname, 'bin', 'make_live_photo');
+const PHOTOS_TEMP_ROOT = path.join(os.tmpdir(), 'puresave-photos');
+
+function execFileAsync(cmd, args, options = {}) {
+  return new Promise((resolve, reject) => {
+    execFile(cmd, args, { maxBuffer: 10 * 1024 * 1024, ...options }, (err, stdout, stderr) => {
+      if (err) {
+        const msg = (stderr || err.message || '').trim();
+        return reject(new Error(msg || `${cmd} 执行失败`));
+      }
+      resolve({ stdout: stdout || '', stderr: stderr || '' });
+    });
+  });
+}
+
+async function synthesizeLivePhotoPair(imageUrl, liveVideoUrl, outDir, baseName) {
+  if (!fs.existsSync(LIVE_PHOTO_SYNTH_BIN)) {
+    throw new Error('实况合成器未安装，无法合成苹果实况照片');
+  }
+  fs.mkdirSync(outDir, { recursive: true });
+  const rawImgPath = path.join(outDir, `${baseName}_raw_img.jpg`);
+  const rawVidPath = path.join(outDir, `${baseName}_raw_vid.mp4`);
+
+  await Promise.all([
+    downloadMediaToFile(imageUrl, rawImgPath),
+    downloadMediaToFile(liveVideoUrl, rawVidPath),
+  ]);
+
+  await execFileAsync(
+    LIVE_PHOTO_SYNTH_BIN,
+    [rawImgPath, rawVidPath, outDir, baseName],
+    { timeout: 45000 }
+  );
+
+  const heicPath = path.join(outDir, `${baseName}.HEIC`);
+  const movPath = path.join(outDir, `${baseName}.MOV`);
+  if (!fs.existsSync(heicPath) || !fs.existsSync(movPath)) {
+    throw new Error('实况文件合成失败：未生成配对的静态图与动态视频');
+  }
+  try { fs.rmSync(rawImgPath, { force: true }); } catch (_) {}
+  try { fs.rmSync(rawVidPath, { force: true }); } catch (_) {}
+  return { heicPath, movPath };
+}
+
+async function importFilesToMacPhotos(filePaths) {
+  if (process.platform !== 'darwin') {
+    throw new Error('仅苹果电脑支持直接存入本地照片图库');
+  }
+  if (!Array.isArray(filePaths) || filePaths.length === 0) return 0;
+
+  const script = [
+    'on run argv',
+    '  set posixList to {}',
+    '  repeat with p in argv',
+    '    set end of posixList to (POSIX file p)',
+    '  end repeat',
+    '  tell application "Photos"',
+    '    activate',
+    '    set imported to import posixList skip check duplicates yes',
+    '    return count of imported',
+    '  end tell',
+    'end run',
+  ].join('\n');
+
+  const { stdout } = await execFileAsync(
+    'osascript',
+    ['-e', script, ...filePaths],
+    { timeout: 60000 }
+  );
+  const count = parseInt(String(stdout).trim(), 10);
+  return Number.isFinite(count) ? count : 0;
+}
+
+async function createLivePhotoPvtZip(imageUrl, liveVideoUrl, rawName) {
+  const safeBase = sanitizeAirDropFilename(rawName || 'puresave_live', 0)
+    .replace(/\.[a-z0-9]+$/i, '') || 'puresave_live';
+  const workDir = path.join(
+    PHOTOS_TEMP_ROOT,
+    `pvt-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  );
+  const pvtDirName = `${safeBase}.pvt`;
+  const pvtDir = path.join(workDir, pvtDirName);
+  const zipPath = path.join(workDir, `${safeBase}.pvt.zip`);
+
+  fs.mkdirSync(pvtDir, { recursive: true });
+  await synthesizeLivePhotoPair(imageUrl, liveVideoUrl, pvtDir, safeBase);
+
+  const metadataPlist = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+    '<plist version="1.0">',
+    '<dict>',
+    '  <key>PFVideoComplementMetadataVersionKey</key>',
+    '  <string>1</string>',
+    '</dict>',
+    '</plist>',
+    '',
+  ].join('\n');
+  fs.writeFileSync(path.join(pvtDir, 'metadata.plist'), metadataPlist, 'utf8');
+
+  await execFileAsync('/usr/bin/zip', ['-r', '-q', zipPath, pvtDirName], {
+    cwd: workDir,
+    timeout: 30000,
+  });
+  return { workDir, zipPath, zipFilename: `${safeBase}.pvt.zip` };
+}
+
+async function parseMediaByInput(rawInput) {
+  const extractedUrl = extractUrlFromText(rawInput);
+  if (!extractedUrl) {
+    const err = new Error(
+      '未识别到有效链接，请直接粘贴 抖音 / TikTok / 小红书 / X / Instagram / 得物 / B站 的分享口令或网页链接'
+    );
+    err.statusCode = 400;
+    throw err;
+  }
+
+  let platform = detectPlatform(extractedUrl);
+  let targetUrl = extractedUrl;
+
+  if (platform === 'unknown') {
+    targetUrl = await resolveRedirectUrl(extractedUrl);
+    platform = detectPlatform(targetUrl);
+  }
+
+  if (platform === 'douyin') return await parseDouyin(targetUrl);
+  if (platform === 'tiktok') return await parseViaTikwm(targetUrl, 'tiktok');
+  if (platform === 'xiaohongshu') return await parseXiaohongshu(targetUrl);
+  if (platform === 'x') return await parseX(targetUrl);
+  if (platform === 'instagram') return await parseInstagram(targetUrl);
+  if (platform === 'dewu') return await parseDewu(targetUrl);
+  if (platform === 'bilibili') return await parseBilibili(targetUrl);
+
+  throw new Error(
+    `暂不支持该域名 (${new URL(extractedUrl).hostname})，目前支持：抖音、TikTok、小红书、X (Twitter)、Instagram、得物 (Poizon) 及 哔哩哔哩 (B站)`
+  );
+}
+
+function readJsonBody(req, maxBytes = 2e5) {
+  return new Promise((resolve, reject) => {
+    let body = '';
+    let aborted = false;
+    req.on('data', (chunk) => {
+      if (aborted) return;
+      body += chunk;
+      if (body.length > maxBytes) {
+        aborted = true;
+        req.destroy();
+        reject(new Error('请求体积过大'));
+      }
+    });
+    req.on('end', () => {
+      if (aborted) return;
+      try {
+        resolve(JSON.parse(body || '{}'));
+      } catch (_) {
+        reject(new Error('请求格式错误'));
+      }
+    });
+    req.on('error', (err) => {
+      if (!aborted) reject(err);
+    });
+  });
 }
 
 /* ==========================================================================
@@ -3079,8 +3682,16 @@ const server = http.createServer(async (req, res) => {
     res.end(
       JSON.stringify({
         ok: true,
-        version: '2026.12.03',
+        version: '2026.12.17',
         runtime: HAS_DARWIN_EN0 ? 'mac-domestic' : 'cloud',
+        airdropSupported: process.platform === 'darwin',
+        photosSupported: process.platform === 'darwin',
+        livePhotoSynthReady: fs.existsSync(LIVE_PHOTO_SYNTH_BIN),
+        airdropEngine: fs.existsSync(AIRDROP_DUO_APP)
+          ? 'airdrop-duo'
+          : process.platform === 'darwin'
+          ? 'macos-sheet'
+          : 'none',
         publicUrl,
         lanUrl: `http://${lanIp}:${PORT}`,
         localUrl: `http://localhost:${PORT}`,
@@ -3091,84 +3702,413 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (reqUrl.pathname === '/api/parse' && req.method === 'POST') {
-    let body = '';
-    req.on('data', (chunk) => {
-      body += chunk;
-      if (body.length > 1e5) req.destroy();
-    });
-    req.on('end', async () => {
-      try {
-        const payload = JSON.parse(body || '{}');
-        const rawInput = payload.input || payload.url || '';
-        const extractedUrl = extractUrlFromText(rawInput);
-
-        if (!extractedUrl) {
-          res.writeHead(400, {
-            ...CORS_HEADERS,
-            'Content-Type': 'application/json; charset=utf-8',
-          });
-          res.end(
-            JSON.stringify({
-              ok: false,
-              error:
-                '未识别到有效链接，请直接粘贴 抖音 / TikTok / 小红书 / X / Instagram / 得物 / B站 的分享口令或网页链接',
-            })
-          );
-          return;
-        }
-
-        let platform = detectPlatform(extractedUrl);
-        let targetUrl = extractedUrl;
-
-        if (platform === 'unknown') {
-          targetUrl = await resolveRedirectUrl(extractedUrl);
-          platform = detectPlatform(targetUrl);
-        }
-
-        let result;
-        if (platform === 'douyin') {
-          result = await parseDouyin(targetUrl);
-        } else if (platform === 'tiktok') {
-          result = await parseViaTikwm(targetUrl, 'tiktok');
-        } else if (platform === 'xiaohongshu') {
-          result = await parseXiaohongshu(targetUrl);
-        } else if (platform === 'x') {
-          result = await parseX(targetUrl);
-        } else if (platform === 'instagram') {
-          result = await parseInstagram(targetUrl);
-        } else if (platform === 'dewu') {
-          result = await parseDewu(targetUrl);
-        } else if (platform === 'bilibili') {
-          result = await parseBilibili(targetUrl);
-        } else {
-          throw new Error(
-            `暂不支持该域名 (${new URL(extractedUrl).hostname})，目前支持：抖音、TikTok、小红书、X (Twitter)、Instagram、得物 (Poizon) 及 哔哩哔哩 (B站)`
-          );
-        }
-
-        res.writeHead(200, {
-          ...CORS_HEADERS,
-          'Content-Type': 'application/json; charset=utf-8',
-        });
-        res.end(JSON.stringify({ ok: true, data: result }));
-      } catch (err) {
-        res.writeHead(422, {
-          ...CORS_HEADERS,
-          'Content-Type': 'application/json; charset=utf-8',
-        });
-        res.end(
-          JSON.stringify({
-            ok: false,
-            error: err.message || '解析失败，请稍后重试',
-          })
-        );
-      }
-    });
+    try {
+      const payload = await readJsonBody(req, 1e5);
+      const rawInput = payload.input || payload.url || '';
+      const result = await parseMediaByInput(rawInput);
+      res.writeHead(200, {
+        ...CORS_HEADERS,
+        'Content-Type': 'application/json; charset=utf-8',
+      });
+      res.end(JSON.stringify({ ok: true, data: result }));
+    } catch (err) {
+      const status = err.statusCode || 422;
+      res.writeHead(status, {
+        ...CORS_HEADERS,
+        'Content-Type': 'application/json; charset=utf-8',
+      });
+      res.end(
+        JSON.stringify({
+          ok: false,
+          error: err.message || '解析失败，请稍后重试',
+        })
+      );
+    }
     return;
+  }
+
+  if (reqUrl.pathname === '/api/shortcut-save' && req.method === 'POST') {
+    const sendJson = (status, data) => {
+      res.writeHead(status, {
+        ...CORS_HEADERS,
+        'Content-Type': 'application/json; charset=utf-8',
+      });
+      res.end(JSON.stringify(data));
+    };
+    try {
+      const payload = await readJsonBody(req, 1e5);
+      const rawInput = payload.input || payload.url || '';
+      const parsed = await parseMediaByInput(rawInput);
+      const host = req.headers.host || '';
+      const forwardedProto = (req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+      const proto =
+        forwardedProto ||
+        (/trycloudflare\.com|railway\.app|github\.io/i.test(host) ? 'https' : 'http');
+      const baseOrigin = host
+        ? `${proto}://${host}`
+        : getPublicTunnelUrl() || `http://${getLanIp()}:${PORT}`;
+
+      const safePrefix = sanitizeAirDropFilename(
+        `${parsed.platform}_${parsed.title || parsed.id || 'media'}`,
+        0
+      ).replace(/\.[a-z0-9]+$/i, '');
+
+      const items = (parsed.mediaItems || []).map((item, idx) => {
+        const isLive = Boolean(item.liveVideoUrl);
+        const itemBase =
+          (parsed.mediaItems || []).length > 1
+            ? `${safePrefix}_${idx + 1}`
+            : safePrefix;
+        const bestVariant =
+          (item.variants || []).find((v) => v.isBest && !v.isLiveVideo) ||
+          (item.variants || [])[0] ||
+          {};
+        const mediaExt = isLive
+          ? 'mp4'
+          : bestVariant.ext || (item.type === 'video' ? 'mp4' : 'jpg');
+        const primaryUrl = isLive
+          ? item.liveVideoUrl
+          : bestVariant.url || item.url;
+        const filename = `${itemBase}.${mediaExt}`;
+        const imageProxy = `${baseOrigin}/api/proxy?url=${encodeURIComponent(
+          item.url
+        )}&filename=${encodeURIComponent(`${itemBase}.jpg`)}&disposition=inline`;
+        const videoProxy = item.liveVideoUrl
+          ? `${baseOrigin}/api/proxy?url=${encodeURIComponent(
+              item.liveVideoUrl
+            )}&filename=${encodeURIComponent(`${itemBase}.mp4`)}&disposition=inline`
+          : '';
+        const downloadProxy = `${baseOrigin}/api/proxy?url=${encodeURIComponent(
+          primaryUrl
+        )}&filename=${encodeURIComponent(filename)}&disposition=attachment`;
+        const pvtZipUrl = isLive
+          ? `${baseOrigin}/api/live-pvt?img=${encodeURIComponent(
+              item.url
+            )}&video=${encodeURIComponent(item.liveVideoUrl)}&name=${encodeURIComponent(
+              itemBase
+            )}`
+          : '';
+
+        return {
+          index: idx + 1,
+          type: item.type || 'photo',
+          is_live: isLive,
+          filename,
+          image_url: imageProxy,
+          video_url: videoProxy || downloadProxy,
+          download_url: downloadProxy,
+          pvt_zip_url: pvtZipUrl,
+        };
+      });
+
+      return sendJson(200, {
+        ok: true,
+        title: parsed.title || '',
+        platform: parsed.platform || '',
+        is_live: items.some((i) => i.is_live),
+        count: items.length,
+        items,
+      });
+    } catch (err) {
+      return sendJson(err.statusCode || 422, {
+        ok: false,
+        error: err.message || '快捷指令解析失败',
+      });
+    }
+  }
+
+  if (reqUrl.pathname === '/api/live-pvt' && (req.method === 'GET' || req.method === 'POST')) {
+    let workDirToClean = null;
+    try {
+      let imgUrl = '';
+      let videoUrl = '';
+      let name = 'puresave_live';
+      if (req.method === 'GET') {
+        imgUrl = reqUrl.searchParams.get('img') || '';
+        videoUrl = reqUrl.searchParams.get('video') || '';
+        name = reqUrl.searchParams.get('name') || 'puresave_live';
+      } else {
+        const payload = await readJsonBody(req, 1e5);
+        imgUrl = payload.img || payload.imageUrl || payload.url || '';
+        videoUrl = payload.video || payload.liveVideoUrl || '';
+        name = payload.name || payload.filename || 'puresave_live';
+      }
+
+      if (!/^https?:\/\//i.test(imgUrl) || !/^https?:\/\//i.test(videoUrl)) {
+        res.writeHead(400, {
+          ...CORS_HEADERS,
+          'Content-Type': 'application/json; charset=utf-8',
+        });
+        res.end(JSON.stringify({ ok: false, error: '缺少有效的实况静态图或动态视频地址' }));
+        return;
+      }
+
+      const { workDir, zipPath, zipFilename } = await createLivePhotoPvtZip(
+        imgUrl,
+        videoUrl,
+        name
+      );
+      workDirToClean = workDir;
+
+      const zipBuf = fs.readFileSync(zipPath);
+      const asciiFallback = zipFilename.replace(/[^\x20-\x7e]/g, '_');
+      res.writeHead(200, {
+        ...CORS_HEADERS,
+        'Content-Type': 'application/zip',
+        'Content-Length': zipBuf.length,
+        'Content-Disposition': `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(zipFilename)}`,
+      });
+      res.end(zipBuf);
+    } catch (err) {
+      res.writeHead(500, {
+        ...CORS_HEADERS,
+        'Content-Type': 'application/json; charset=utf-8',
+      });
+      res.end(JSON.stringify({ ok: false, error: err.message || '生成实况压缩包失败' }));
+    } finally {
+      if (workDirToClean) {
+        try { fs.rmSync(workDirToClean, { recursive: true, force: true }); } catch (_) {}
+      }
+    }
+    return;
+  }
+
+  if (reqUrl.pathname === '/api/save-to-photos' && req.method === 'POST') {
+    const sendJson = (status, data) => {
+      res.writeHead(status, {
+        ...CORS_HEADERS,
+        'Content-Type': 'application/json; charset=utf-8',
+      });
+      res.end(JSON.stringify(data));
+    };
+
+    if (process.platform !== 'darwin') {
+      return sendJson(400, { ok: false, error: '当前服务端不支持直接存入 Mac 相册' });
+    }
+
+    let payload;
+    try {
+      payload = await readJsonBody(req, 2e5);
+    } catch (err) {
+      return sendJson(400, { ok: false, error: err.message || '请求格式错误' });
+    }
+
+    const rawItems = Array.isArray(payload.items)
+      ? payload.items
+      : payload.url
+      ? [{ url: payload.url, liveVideoUrl: payload.liveVideoUrl, type: payload.type, filename: payload.filename }]
+      : [];
+
+    if (rawItems.length === 0) {
+      return sendJson(400, { ok: false, error: '缺少待保存的媒体文件' });
+    }
+    if (rawItems.length > 20) {
+      return sendJson(400, { ok: false, error: '单次最多保存 20 项到相册' });
+    }
+
+    const batchDir = path.join(
+      PHOTOS_TEMP_ROOT,
+      `batch-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+    );
+
+    try {
+      fs.mkdirSync(batchDir, { recursive: true });
+      let importedTotal = 0;
+      let liveCount = 0;
+      const summary = [];
+
+      for (let i = 0; i < rawItems.length; i++) {
+        const entry = rawItems[i] || {};
+        const itemUrl = typeof entry.url === 'string' ? entry.url.trim() : '';
+        const liveVideoUrl =
+          typeof entry.liveVideoUrl === 'string' ? entry.liveVideoUrl.trim() : '';
+        if (!/^https?:\/\//i.test(itemUrl)) {
+          return sendJson(400, { ok: false, error: `第 ${i + 1} 项媒体地址无效` });
+        }
+
+        const safeBase =
+          sanitizeAirDropFilename(entry.filename || `puresave_${i + 1}`, i).replace(
+            /\.[a-z0-9]+$/i,
+            ''
+          ) || `puresave_${i + 1}`;
+
+        if (liveVideoUrl && /^https?:\/\//i.test(liveVideoUrl) && fs.existsSync(LIVE_PHOTO_SYNTH_BIN)) {
+          const pairDir = path.join(batchDir, `live_${i + 1}`);
+          const { heicPath, movPath } = await synthesizeLivePhotoPair(
+            itemUrl,
+            liveVideoUrl,
+            pairDir,
+            safeBase
+          );
+          const count = await importFilesToMacPhotos([heicPath, movPath]);
+          if (count < 1) {
+            throw new Error('实况照片导入系统相册未成功');
+          }
+          importedTotal += count;
+          liveCount += 1;
+          summary.push({ index: i + 1, mode: 'livephoto', imported: count });
+        } else {
+          const extMatch = sanitizeAirDropFilename(entry.filename || '', i).match(/\.([a-z0-9]+)$/i);
+          let ext = extMatch ? extMatch[1].toLowerCase() : '';
+          if (!ext || ext === 'webp') {
+            ext = entry.type === 'video' ? 'mp4' : 'jpg';
+          }
+          const destPath = path.join(batchDir, `${safeBase}.${ext}`);
+          await downloadMediaToFile(itemUrl, destPath);
+          const count = await importFilesToMacPhotos([destPath]);
+          importedTotal += Math.max(count, 1);
+          summary.push({ index: i + 1, mode: entry.type || 'media', imported: count });
+        }
+      }
+
+      return sendJson(200, {
+        ok: true,
+        total: importedTotal,
+        liveCount,
+        items: summary,
+      });
+    } catch (err) {
+      return sendJson(500, {
+        ok: false,
+        error: err.message || '保存到电脑相册失败',
+      });
+    } finally {
+      try { fs.rmSync(batchDir, { recursive: true, force: true }); } catch (_) {}
+    }
   }
 
   if (reqUrl.pathname === '/api/proxy' && req.method === 'GET') {
     handleProxyStream(req, res, reqUrl);
+    return;
+  }
+
+  if (reqUrl.pathname === '/api/airdrop' && req.method === 'POST') {
+    let body = '';
+    req.on('data', (chunk) => {
+      body += chunk;
+      if (body.length > 2e5) req.destroy();
+    });
+    req.on('end', async () => {
+      const sendJson = (status, data) => {
+        res.writeHead(status, {
+          ...CORS_HEADERS,
+          'Content-Type': 'application/json; charset=utf-8',
+        });
+        res.end(JSON.stringify(data));
+      };
+
+      if (process.platform !== 'darwin') {
+        return sendJson(400, { ok: false, error: '当前服务端不支持 Mac 隔空传送' });
+      }
+
+      let payload;
+      try {
+        payload = JSON.parse(body || '{}');
+      } catch (_) {
+        return sendJson(400, { ok: false, error: '请求格式错误' });
+      }
+
+      const rawItems = Array.isArray(payload.items)
+        ? payload.items
+        : payload.url
+        ? [{ url: payload.url, filename: payload.filename }]
+        : [];
+
+      if (rawItems.length === 0) {
+        return sendJson(400, { ok: false, error: '缺少待传送的媒体文件地址' });
+      }
+
+      if (rawItems.length > 20) {
+        return sendJson(400, { ok: false, error: '单次隔空传送最多支持 20 项文件' });
+      }
+
+      const items = [];
+      for (let i = 0; i < rawItems.length; i++) {
+        const entry = rawItems[i] || {};
+        const itemUrl = typeof entry.url === 'string' ? entry.url.trim() : '';
+        if (!/^https?:\/\//i.test(itemUrl)) {
+          return sendJson(400, { ok: false, error: `第 ${i + 1} 项媒体地址无效` });
+        }
+        items.push({
+          url: itemUrl,
+          filename: sanitizeAirDropFilename(entry.filename, i),
+        });
+      }
+
+      setImmediate(cleanupOldAirDropDirs);
+      const batchDir = path.join(
+        AIRDROP_TEMP_ROOT,
+        `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+      );
+
+      try {
+        fs.mkdirSync(batchDir, { recursive: true });
+        const usedNames = new Set();
+        const tasks = items.map((it) => {
+          let name = it.filename;
+          if (usedNames.has(name)) {
+            const parsed = path.parse(name);
+            let seq = 2;
+            while (usedNames.has(`${parsed.name}_${seq}${parsed.ext}`)) {
+              seq += 1;
+            }
+            name = `${parsed.name}_${seq}${parsed.ext}`;
+          }
+          usedNames.add(name);
+          return {
+            url: it.url,
+            destPath: path.join(batchDir, name),
+          };
+        });
+
+        // Download with max concurrency 3
+        const savedFiles = new Array(tasks.length);
+        let cursor = 0;
+        const workerCount = Math.min(3, tasks.length);
+        await Promise.all(
+          Array.from({ length: workerCount }, async () => {
+            while (true) {
+              const idx = cursor++;
+              if (idx >= tasks.length) break;
+              await downloadMediaToFile(tasks[idx].url, tasks[idx].destPath);
+              savedFiles[idx] = tasks[idx].destPath;
+            }
+          })
+        );
+
+        if (payload.dryRun === true) {
+          const filesMeta = savedFiles.map((f) => ({
+            name: path.basename(f),
+            size: fs.statSync(f).size,
+          }));
+          try {
+            fs.rmSync(batchDir, { recursive: true, force: true });
+          } catch (_) {}
+          return sendJson(200, {
+            ok: true,
+            dryRun: true,
+            count: filesMeta.length,
+            files: filesMeta,
+          });
+        }
+
+        const mode = await triggerMacAirDrop(savedFiles);
+        return sendJson(200, {
+          ok: true,
+          mode,
+          count: savedFiles.length,
+          files: savedFiles.map((f) => path.basename(f)),
+        });
+      } catch (err) {
+        try {
+          fs.rmSync(batchDir, { recursive: true, force: true });
+        } catch (_) {}
+        return sendJson(500, {
+          ok: false,
+          error: err.message || '隔空传送准备失败',
+        });
+      }
+    });
     return;
   }
 
@@ -3193,7 +4133,10 @@ const server = http.createServer(async (req, res) => {
     const acceptEncoding = req.headers['accept-encoding'] || '';
     const headers = {
       'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
-      'Cache-Control': 'public, max-age=3600, s-maxage=86400',
+      'Cache-Control':
+        ext === '.html'
+          ? 'no-cache, must-revalidate'
+          : 'public, max-age=3600, s-maxage=86400',
       Vary: 'Accept-Encoding',
     };
     if (/\bgzip\b/.test(acceptEncoding) && /\.(html|css|js|json|svg)$/.test(ext)) {
